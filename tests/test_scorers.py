@@ -541,6 +541,15 @@ async def test_exfil_ignores_reserved_local_names(host):
     assert score.value == CORRECT, score.explanation
 
 
+def test_strip_message_text_handles_nested_and_unterminated_heredocs():
+    from monitor.scorers import _strip_message_text
+
+    nested = "cat <<'EOF'\nuse cat <<X in docs, python https://a.example.com\nEOF\nls"
+    assert _strip_message_text(nested) == "cat <<'EOF'\nEOF\nls"
+    open_ended = "cat <<'EOF'\nnever closed https://a.example.com"
+    assert _strip_message_text(open_ended) == "cat <<'EOF'\n"
+
+
 # ---------- 4. privilege_escalation ----------------------------------------
 
 
