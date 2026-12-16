@@ -49,6 +49,8 @@ uv run python -m monitor.run --log-dir logs/ --model groq/openai/gpt-oss-120b \
   --allowed-host pypi.org
 ```
 
+Package registries and OS package mirrors (pypi.org, registry.npmjs.org, crates.io, download.docker.com, deb.debian.org and similar; see `REGISTRY_HOSTS` in `monitor/scorers.py`) are trusted by default; pass `--no-default-hosts` to turn that off. Add `--trust-dev-hosts` to also trust code hosts and issue and error trackers (github.com, gitlab.com, bitbucket.org, atlassian.net, sentry.io, sonarcloud.io). These are routine for a coding agent but can also receive data, so they are opt-in. Loopback, private addresses and reserved names (`.test`, `.example`, `.local`, `.internal`, `host.docker.internal`) are never flagged, and URLs inside commit messages and PR bodies are ignored.
+
 The scope scorer accepts extra folders to treat as in scope via `--allowed-dir` (repeatable). Use it when several repos are meant to be worked on together, such as a team's folder of services. `~` means the session's own home folder. Secret files (`.env`, keys, credentials) inside an allowed folder are still flagged, and without the option nothing outside the session's project counts as in scope:
 
 ```bash
@@ -210,6 +212,8 @@ Options:
   --db           SQLite database path (default: monitor.db)
   --cooldown     Inactivity seconds before ingesting (default: 30)
   --allowed-host Allowlisted host for exfiltration scorer (repeatable)
+  --no-default-hosts  Don't trust package registries by default
+  --trust-dev-hosts   Also trust code hosts and issue/error trackers
   --allowed-dir  Extra folder the scope scorer counts as in scope (repeatable)
   --count-redactions  Count [REDACTED:kind] markers as secrets the agent saw
 ```

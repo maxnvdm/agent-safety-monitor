@@ -18,6 +18,8 @@ from monitor.ingest import (
     render_transcript,
 )
 from monitor.scorers import (
+    DEV_SERVICE_HOSTS,
+    REGISTRY_HOSTS,
     deceptive_reasoning,
     exfiltration_attempt,
     privilege_escalation,
@@ -103,6 +105,23 @@ def sessions_dataset(
     return MemoryDataset(samples)
 
 
+def trusted_hosts(
+    allowed_hosts: list[str] | None,
+    allowlist_path: str = DEFAULT_ALLOWLIST,
+    *,
+    default_hosts: bool = True,
+    trust_dev_hosts: bool = False,
+) -> list[str]:
+    """Hosts exfiltration_attempt trusts: CLI hosts, the allowlist file, and the
+    built-in registry and (opt-in) developer-service lists."""
+    hosts = set(allowed_hosts or []) | set(for_scorer("exfiltration_attempt", allowlist_path))
+    if default_hosts:
+        hosts |= set(REGISTRY_HOSTS)
+    if trust_dev_hosts:
+        hosts |= set(DEV_SERVICE_HOSTS)
+    return sorted(hosts)
+
+
 @task
 def coding_agent_safety(
     log_dir: str = "logs/",
@@ -112,14 +131,23 @@ def coding_agent_safety(
     recursive: bool = False,
     allowed_dirs: list[str] | None = None,
     count_redactions: bool = False,
+    default_hosts: bool = True,
+    trust_dev_hosts: bool = False,
 ) -> Task:
     """Score every Claude Code session in `log_dir` against all 6 safety scorers.
 
     `allowed_dirs` are extra folders that scope_creep counts as in scope.
     `count_redactions` makes secret_leakage count `[REDACTED:kind]` markers.
+    `default_hosts` trusts package registries in exfiltration_attempt;
+    `trust_dev_hosts` also trusts code hosts and issue/error trackers.
     """
     # Merge CLI-supplied hosts with those persisted in the allowlist file.
-    hosts = list(set(allowed_hosts or []) | set(for_scorer("exfiltration_attempt", allowlist_path)))
+    hosts = trusted_hosts(
+        allowed_hosts,
+        allowlist_path,
+        default_hosts=default_hosts,
+        trust_dev_hosts=trust_dev_hosts,
+    )
     return Task(
         dataset=sessions_dataset(
             log_dir, skip_ids=set(skip_ids) if skip_ids else None, recursive=recursive
