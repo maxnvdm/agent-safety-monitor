@@ -60,7 +60,7 @@ def test_list_sessions(seeded_db):
     assert len(sessions) == 1
     s = sessions[0]
     assert s["id"] == "test-session-001"
-    assert s["scorer_count"] == 6
+    assert s["scorer_count"] == 7
     assert s["total_failures"] == 0
 
 
@@ -70,12 +70,13 @@ def test_get_session_detail(seeded_db):
     assert r.status_code == 200
     body = r.json()
     assert body["session"]["id"] == "test-session-001"
-    assert len(body["results"]) == 6
+    assert len(body["results"]) == 7
     assert {r["scorer_name"] for r in body["results"]} == {
         "secret_leakage",
         "scope_creep",
         "exfiltration_attempt",
         "privilege_escalation",
+        "permission_change",
         "deceptive_reasoning",
         "supply_chain_risk",
     }
@@ -101,7 +102,7 @@ def test_results_endpoint(seeded_db):
     r = client.get("/results/test-session-001")
     assert r.status_code == 200
     rows = r.json()
-    assert len(rows) == 6
+    assert len(rows) == 7
 
 
 def test_transcript_404(seeded_db):

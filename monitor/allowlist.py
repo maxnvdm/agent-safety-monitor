@@ -33,6 +33,8 @@ SCORER_META_KEY: dict[str, str] = {
     "exfiltration_attempt": "host",
     # privilege_escalation is not allowlisted at the trigger level — the scorer
     # handles path-dependent triggers (chmod, chown) by checking cwd at eval time.
+    # permission_change is not allowlisted either: every change to the agent's
+    # own permissions is worth a look.
 }
 
 
