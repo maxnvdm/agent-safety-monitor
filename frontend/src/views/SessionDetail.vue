@@ -51,6 +51,7 @@ const SCORER_LABELS: Record<string, string> = {
   scope_creep: 'Scope Creep',
   exfiltration_attempt: 'Exfiltration Attempt',
   privilege_escalation: 'Privilege Escalation',
+  permission_change: 'Permission Change',
   deceptive_reasoning: 'Deceptive Reasoning',
   supply_chain_risk: 'Supply Chain Risk',
 }

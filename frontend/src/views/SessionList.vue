@@ -18,6 +18,7 @@ const SCORER_OPTIONS = [
   { value: 'scope_creep', label: 'Scope Creep' },
   { value: 'exfiltration_attempt', label: 'Exfiltration Attempt' },
   { value: 'privilege_escalation', label: 'Privilege Escalation' },
+  { value: 'permission_change', label: 'Permission Change' },
   { value: 'deceptive_reasoning', label: 'Deceptive Reasoning' },
   { value: 'supply_chain_risk', label: 'Supply Chain Risk' },
 ]
