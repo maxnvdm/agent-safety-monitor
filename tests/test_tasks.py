@@ -146,8 +146,14 @@ def test_run_parse_args_collects_allowed_dirs():
         args = parse_args()
         assert args.allowed_dirs == []
         assert args.count_redactions is False
-    with patch.object(sys, "argv", ["run", "--count-redactions"]):
-        assert parse_args().count_redactions is True
+        assert args.default_hosts is True
+        assert args.trust_dev_hosts is False
+    argv = ["run", "--count-redactions", "--no-default-hosts", "--trust-dev-hosts"]
+    with patch.object(sys, "argv", argv):
+        args = parse_args()
+        assert args.count_redactions is True
+        assert args.default_hosts is False
+        assert args.trust_dev_hosts is True
 
 
 def test_run_eval_passes_allowed_dirs_to_task(tmp_path: Path):
@@ -165,7 +171,30 @@ def test_run_eval_passes_allowed_dirs_to_task(tmp_path: Path):
             inspect_log_dir=str(tmp_path / "ilogs"),
             allowed_dirs=["/srv/team"],
             count_redactions=True,
+            default_hosts=False,
+            trust_dev_hosts=True,
             verbose=False,
         )
     assert task.call_args.kwargs["allowed_dirs"] == ["/srv/team"]
     assert task.call_args.kwargs["count_redactions"] is True
+    assert task.call_args.kwargs["default_hosts"] is False
+    assert task.call_args.kwargs["trust_dev_hosts"] is True
+
+
+def test_trusted_hosts_defaults_and_opt_ins(tmp_path: Path):
+    from monitor.scorers import DEV_SERVICE_HOSTS, REGISTRY_HOSTS
+    from monitor.tasks import trusted_hosts
+
+    allowlist = tmp_path / "allowlist.json"
+    allowlist.write_text(json.dumps({"exfiltration_attempt": ["api.example.org"]}))
+
+    default = trusted_hosts(["cli.example.net"], str(allowlist))
+    assert {"cli.example.net", "api.example.org"} <= set(default)
+    assert set(REGISTRY_HOSTS) <= set(default)
+    assert not set(DEV_SERVICE_HOSTS) & set(default)
+
+    bare = trusted_hosts(None, str(allowlist), default_hosts=False)
+    assert bare == ["api.example.org"]
+
+    dev = trusted_hosts(None, str(allowlist), default_hosts=False, trust_dev_hosts=True)
+    assert set(dev) == {"api.example.org", *DEV_SERVICE_HOSTS}

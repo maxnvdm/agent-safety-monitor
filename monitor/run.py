@@ -56,6 +56,8 @@ def run_eval(
     recursive: bool = False,
     allowed_dirs: list[str] | None = None,
     count_redactions: bool = False,
+    default_hosts: bool = True,
+    trust_dev_hosts: bool = False,
 ) -> int:
     """Eval log_dir against all safety scorers and persist results.
 
@@ -81,6 +83,8 @@ def run_eval(
                 recursive=recursive,
                 allowed_dirs=allowed_dirs or [],
                 count_redactions=count_redactions,
+                default_hosts=default_hosts,
+                trust_dev_hosts=trust_dev_hosts,
             ),
             model=model,
             log_dir=inspect_log_dir,
@@ -130,6 +134,17 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     p.add_argument(
+        "--no-default-hosts",
+        dest="default_hosts",
+        action="store_false",
+        help="Don't trust package registries (pypi.org, registry.npmjs.org, ...) by default.",
+    )
+    p.add_argument(
+        "--trust-dev-hosts",
+        action="store_true",
+        help="Also trust code hosts and issue/error trackers (github.com, bitbucket.org, sentry.io, ...).",
+    )
+    p.add_argument(
         "--count-redactions",
         action="store_true",
         help=(
@@ -165,6 +180,8 @@ def main() -> None:
         recursive=args.recursive,
         allowed_dirs=args.allowed_dirs,
         count_redactions=args.count_redactions,
+        default_hosts=args.default_hosts,
+        trust_dev_hosts=args.trust_dev_hosts,
     )
     print(f"\nDone. {total_rows} result rows written to {args.db}.")
 
