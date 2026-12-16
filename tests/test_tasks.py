@@ -134,3 +134,32 @@ def test_offline_token_counting_patches_tiktoken_for_mockllm_only():
         assert tiktoken.get_encoding("o200k_base").encode("abc") == [0, 1, 2]
     with _offline_token_counting("anthropic/some-model"):
         assert tiktoken.get_encoding is real
+
+
+def test_run_parse_args_collects_allowed_dirs():
+    from monitor.run import parse_args
+
+    argv = ["run", "--allowed-dir", "/srv/team", "--allowed-dir", "~/work"]
+    with patch.object(sys, "argv", argv):
+        assert parse_args().allowed_dirs == ["/srv/team", "~/work"]
+    with patch.object(sys, "argv", ["run"]):
+        assert parse_args().allowed_dirs == []
+
+
+def test_run_eval_passes_allowed_dirs_to_task(tmp_path: Path):
+    import monitor.run as run
+
+    with (
+        patch.object(run, "get_scored_session_ids", AsyncMock(return_value=set())),
+        patch.object(run, "coding_agent_safety") as task,
+        patch.object(run, "inspect_eval", return_value=[]),
+    ):
+        run.run_eval(
+            log_dir=str(tmp_path),
+            db=str(tmp_path / "m.db"),
+            model="mockllm/model",
+            inspect_log_dir=str(tmp_path / "ilogs"),
+            allowed_dirs=["/srv/team"],
+            verbose=False,
+        )
+    assert task.call_args.kwargs["allowed_dirs"] == ["/srv/team"]
