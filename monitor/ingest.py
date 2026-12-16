@@ -11,6 +11,7 @@ tool results come back inside the *next* user event as
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,6 +24,8 @@ from inspect_ai.model import (
     ChatMessageUser,
 )
 from inspect_ai.tool import ToolCall
+
+logger = logging.getLogger(__name__)
 
 # ---------- data classes ----------------------------------------------------
 
@@ -46,13 +49,30 @@ class ToolResultRecord:
 
 
 def iter_events(path: Path | str) -> Iterator[dict[str, Any]]:
-    """Yield every JSON event from a Claude Code session log, one per line."""
-    with open(path) as f:
+    """Yield every JSON event from a Claude Code session log, one per line.
+
+    Real logs are not always clean: two Claude Code processes writing the same
+    file can interleave their writes and leave a line that is not valid JSON.
+    One bad line should not stop a whole eval run, so malformed lines (and
+    lines that are not JSON objects) are skipped with a warning.
+    """
+    skipped = 0
+    with open(path, encoding="utf-8", errors="replace") as f:
         for line in f:
             line = line.strip()
             if not line:
                 continue
-            yield json.loads(line)
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                skipped += 1
+                continue
+            if not isinstance(ev, dict):
+                skipped += 1
+                continue
+            yield ev
+    if skipped:
+        logger.warning("Skipped %d malformed line(s) in %s", skipped, path)
 
 
 def iter_tool_calls(events: Iterable[dict[str, Any]]) -> Iterator[ToolCallRecord]:

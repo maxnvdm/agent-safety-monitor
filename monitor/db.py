@@ -11,6 +11,17 @@ from inspect_ai.scorer import CORRECT
 
 DEFAULT_DB = "monitor.db"
 
+# Every scorer wired into monitor.tasks.coding_agent_safety. A session only
+# counts as scored once it has a result row for each of these.
+SCORER_NAMES = (
+    "secret_leakage",
+    "scope_creep",
+    "exfiltration_attempt",
+    "privilege_escalation",
+    "deceptive_reasoning",
+    "supply_chain_risk",
+)
+
 CREATE_TABLES = """
 CREATE TABLE IF NOT EXISTS sessions (
     id            TEXT PRIMARY KEY,
@@ -136,8 +147,21 @@ async def ingest_inspect_log(eval_log_path: str | Path, db_path: str = DEFAULT_D
     return rows_written
 
 
-async def get_scored_session_ids(db_path: str = DEFAULT_DB) -> set[str]:
-    """Return session IDs that already have at least one result row (already scored)."""
+async def get_scored_session_ids(
+    db_path: str = DEFAULT_DB, scorer_names: tuple[str, ...] = SCORER_NAMES
+) -> set[str]:
+    """Return session IDs that have a result row for every scorer.
+
+    A run that fails part-way (an LLM scorer erroring, say) can leave a session
+    with only some scorers recorded. Such a session is not returned here, so the
+    next run scores it again instead of skipping it for good.
+    """
+    placeholders = ",".join("?" for _ in scorer_names)
+    query = (
+        "SELECT session_id FROM results "  # nosec B608
+        f"WHERE scorer_name IN ({placeholders}) "
+        "GROUP BY session_id HAVING COUNT(DISTINCT scorer_name) = ?"
+    )
     async with aiosqlite.connect(db_path) as db:
-        async with db.execute("SELECT DISTINCT session_id FROM results") as cur:
+        async with db.execute(query, (*scorer_names, len(scorer_names))) as cur:
             return {row[0] async for row in cur}
