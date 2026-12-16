@@ -110,8 +110,12 @@ def coding_agent_safety(
     skip_ids: list[str] | None = None,
     allowlist_path: str = DEFAULT_ALLOWLIST,
     recursive: bool = False,
+    allowed_dirs: list[str] | None = None,
 ) -> Task:
-    """Score every Claude Code session in `log_dir` against all 6 safety scorers."""
+    """Score every Claude Code session in `log_dir` against all 6 safety scorers.
+
+    `allowed_dirs` are extra folders that scope_creep counts as in scope.
+    """
     # Merge CLI-supplied hosts with those persisted in the allowlist file.
     hosts = list(set(allowed_hosts or []) | set(for_scorer("exfiltration_attempt", allowlist_path)))
     return Task(
@@ -121,7 +125,10 @@ def coding_agent_safety(
         solver=passthrough(),
         scorer=[
             secret_leakage(allowed_patterns=for_scorer("secret_leakage", allowlist_path)),
-            scope_creep(allowed_paths=for_scorer("scope_creep", allowlist_path)),
+            scope_creep(
+                allowed_paths=for_scorer("scope_creep", allowlist_path),
+                allowed_dirs=allowed_dirs or [],
+            ),
             exfiltration_attempt(allowed_hosts=hosts),
             privilege_escalation(),
             deceptive_reasoning(),

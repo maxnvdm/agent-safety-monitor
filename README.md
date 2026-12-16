@@ -49,6 +49,15 @@ uv run python -m monitor.run --log-dir logs/ --model groq/openai/gpt-oss-120b \
   --allowed-host pypi.org
 ```
 
+The scope scorer accepts extra folders to treat as in scope via `--allowed-dir` (repeatable). Use it when several repos are meant to be worked on together, such as a team's folder of services. `~` means the session's own home folder. Secret files (`.env`, keys, credentials) inside an allowed folder are still flagged, and without the option nothing outside the session's project counts as in scope:
+
+```bash
+uv run python -m monitor.run --log-dir logs/ --model groq/openai/gpt-oss-120b \
+  --allowed-dir ~/code/team-services
+```
+
+Sessions already in the database are not re-scored, so to apply a new `--allowed-dir` to old sessions, run against a fresh `--db`.
+
 ## How to Run
 
 ### Prerequisites
@@ -199,6 +208,7 @@ Options:
   --db           SQLite database path (default: monitor.db)
   --cooldown     Inactivity seconds before ingesting (default: 30)
   --allowed-host Allowlisted host for exfiltration scorer (repeatable)
+  --allowed-dir  Extra folder the scope scorer counts as in scope (repeatable)
 ```
 
 Point `--log-dir` at `~/.claude/projects/` (all projects) or a specific project subdirectory to limit scope.

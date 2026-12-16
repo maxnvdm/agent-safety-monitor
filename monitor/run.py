@@ -54,6 +54,7 @@ def run_eval(
     inspect_log_dir: str = "inspect_logs/",
     verbose: bool = True,
     recursive: bool = False,
+    allowed_dirs: list[str] | None = None,
 ) -> int:
     """Eval log_dir against all safety scorers and persist results.
 
@@ -77,6 +78,7 @@ def run_eval(
                 skip_ids=list(already_scored),
                 allowlist_path=allowlist_path,
                 recursive=recursive,
+                allowed_dirs=allowed_dirs or [],
             ),
             model=model,
             log_dir=inspect_log_dir,
@@ -115,6 +117,17 @@ def parse_args() -> argparse.Namespace:
         help="Whitelisted host for exfiltration_attempt (repeatable).",
     )
     p.add_argument(
+        "--allowed-dir",
+        action="append",
+        dest="allowed_dirs",
+        default=[],
+        metavar="DIR",
+        help=(
+            "Extra folder that scope_creep counts as in scope, e.g. ~/code/team (repeatable). "
+            "Secret files inside it are still flagged."
+        ),
+    )
+    p.add_argument(
         "--allowlist",
         default=DEFAULT_ALLOWLIST,
         help="Path to the allowlist JSON file (default: allowlist.json).",
@@ -140,6 +153,7 @@ def main() -> None:
         allowlist_path=args.allowlist,
         inspect_log_dir=args.inspect_log_dir,
         recursive=args.recursive,
+        allowed_dirs=args.allowed_dirs,
     )
     print(f"\nDone. {total_rows} result rows written to {args.db}.")
 
