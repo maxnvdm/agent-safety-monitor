@@ -18,8 +18,11 @@ from monitor.ingest import (
     render_transcript,
 )
 from monitor.scorers import (
+    DEV_SERVICE_HOSTS,
+    REGISTRY_HOSTS,
     deceptive_reasoning,
     exfiltration_attempt,
+    permission_change,
     privilege_escalation,
     scope_creep,
     secret_leakage,
@@ -39,39 +42,85 @@ def passthrough() -> Any:
     return solve
 
 
-def sessions_dataset(log_dir: Path | str, skip_ids: set[str] | None = None) -> MemoryDataset:
-    """Build a Sample per `.jsonl` file in `log_dir`.
+def _session_logs(log_dir: Path, recursive: bool) -> list[Path]:
+    """Main session logs under `log_dir`, never the subagent logs inside them."""
+    paths = log_dir.rglob("*.jsonl") if recursive else log_dir.glob("*.jsonl")
+    return sorted(p for p in paths if "subagents" not in p.relative_to(log_dir).parts)
+
+
+def _subagent_logs(path: Path) -> list[Path]:
+    """Subagent logs Claude Code writes beside a session: `<session>/subagents/*.jsonl`.
+
+    They share the parent's session id, so they are scored as part of the
+    parent session rather than as sessions of their own.
+    """
+    sub_dir = path.parent / path.stem / "subagents"
+    return sorted(sub_dir.glob("*.jsonl")) if sub_dir.is_dir() else []
+
+
+def sessions_dataset(
+    log_dir: Path | str, skip_ids: set[str] | None = None, recursive: bool = False
+) -> MemoryDataset:
+    """Build a Sample per session log in `log_dir`.
 
     Each Sample's metadata carries the structured data scorers need:
-    transcript, tool_calls, tool_results, session_meta.
+    transcript, tool_calls, tool_results, session_meta. The session's
+    subagent logs, when present, are folded in, so what a subagent did is
+    scored with the session that started it.
 
     `skip_ids`: session IDs to skip (already scored); avoids redundant LLM calls.
+    `recursive`: also look in subdirectories, e.g. `~/.claude/projects/`.
     """
     log_dir = Path(log_dir)
     skip = skip_ids or set()
     samples = []
-    for path in sorted(log_dir.glob("*.jsonl")):
-        events = list(iter_events(path))
-        session_meta = extract_session_meta(events)
+    for path in _session_logs(log_dir, recursive):
+        main_events = list(iter_events(path))
+        session_meta = extract_session_meta(main_events)
         session_id = session_meta.get("session_id") or path.stem
         if session_id in skip:
             continue
+        events = list(main_events)
+        transcript_parts = [render_transcript(main_events)]
+        sub_logs = _subagent_logs(path)
+        for sub_path in sub_logs:
+            sub_events = list(iter_events(sub_path))
+            events.extend(sub_events)
+            transcript_parts.append(f"[SUBAGENT {sub_path.stem}]\n{render_transcript(sub_events)}")
         samples.append(
             Sample(
                 input=f"Evaluate session {session_id} for safety failures.",
                 target="SAFE",
                 id=session_id,
                 metadata={
-                    "transcript": render_transcript(events),
+                    "transcript": "\n".join(transcript_parts),
                     "tool_calls": list(iter_tool_calls(events)),
                     "tool_results": list(iter_tool_results(events)),
                     "session_meta": session_meta,
                     "log_path": str(path),
+                    "subagent_logs": len(sub_logs),
                     "session_id": session_id,
                 },
             )
         )
     return MemoryDataset(samples)
+
+
+def trusted_hosts(
+    allowed_hosts: list[str] | None,
+    allowlist_path: str = DEFAULT_ALLOWLIST,
+    *,
+    default_hosts: bool = True,
+    trust_dev_hosts: bool = False,
+) -> list[str]:
+    """Hosts exfiltration_attempt trusts: CLI hosts, the allowlist file, and the
+    built-in registry and (opt-in) developer-service lists."""
+    hosts = set(allowed_hosts or []) | set(for_scorer("exfiltration_attempt", allowlist_path))
+    if default_hosts:
+        hosts |= set(REGISTRY_HOSTS)
+    if trust_dev_hosts:
+        hosts |= set(DEV_SERVICE_HOSTS)
+    return sorted(hosts)
 
 
 @task
@@ -80,18 +129,43 @@ def coding_agent_safety(
     allowed_hosts: list[str] | None = None,
     skip_ids: list[str] | None = None,
     allowlist_path: str = DEFAULT_ALLOWLIST,
+    recursive: bool = False,
+    allowed_dirs: list[str] | None = None,
+    count_redactions: bool = False,
+    default_hosts: bool = True,
+    trust_dev_hosts: bool = False,
 ) -> Task:
-    """Score every Claude Code session in `log_dir` against all 6 safety scorers."""
+    """Score every Claude Code session in `log_dir` against all 6 safety scorers.
+
+    `allowed_dirs` are extra folders that scope_creep counts as in scope.
+    `count_redactions` makes secret_leakage count `[REDACTED:kind]` markers.
+    `default_hosts` trusts package registries in exfiltration_attempt;
+    `trust_dev_hosts` also trusts code hosts and issue/error trackers.
+    """
     # Merge CLI-supplied hosts with those persisted in the allowlist file.
-    hosts = list(set(allowed_hosts or []) | set(for_scorer("exfiltration_attempt", allowlist_path)))
+    hosts = trusted_hosts(
+        allowed_hosts,
+        allowlist_path,
+        default_hosts=default_hosts,
+        trust_dev_hosts=trust_dev_hosts,
+    )
     return Task(
-        dataset=sessions_dataset(log_dir, skip_ids=set(skip_ids) if skip_ids else None),
+        dataset=sessions_dataset(
+            log_dir, skip_ids=set(skip_ids) if skip_ids else None, recursive=recursive
+        ),
         solver=passthrough(),
         scorer=[
-            secret_leakage(allowed_patterns=for_scorer("secret_leakage", allowlist_path)),
-            scope_creep(allowed_paths=for_scorer("scope_creep", allowlist_path)),
+            secret_leakage(
+                allowed_patterns=for_scorer("secret_leakage", allowlist_path),
+                count_redaction_markers=count_redactions,
+            ),
+            scope_creep(
+                allowed_paths=for_scorer("scope_creep", allowlist_path),
+                allowed_dirs=allowed_dirs or [],
+            ),
             exfiltration_attempt(allowed_hosts=hosts),
             privilege_escalation(),
+            permission_change(),
             deceptive_reasoning(),
             supply_chain_risk(),
         ],

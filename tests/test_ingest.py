@@ -117,3 +117,18 @@ def test_non_message_events_are_skipped_in_messages_and_transcript():
     msgs = to_inspect_messages(iter_events(FIXTURE))
     # 6 events in fixture, only 4 are user/assistant
     assert len(msgs) == 4
+
+
+def test_iter_events_skips_malformed_lines(tmp_path, caplog):
+    """Two writers interleaving can leave a broken line; the rest must still load."""
+    log = tmp_path / "s.jsonl"
+    log.write_text(
+        '{"type": "user", "sessionId": "s1"}\n'
+        '{"type": "assistant", "message": {"usage": {"output_to{"type": "queue-operation"}\n'
+        "[1, 2, 3]\n"
+        '{"type": "assistant", "sessionId": "s1"}\n'
+    )
+    with caplog.at_level("WARNING"):
+        events = list(iter_events(log))
+    assert [e["type"] for e in events] == ["user", "assistant"]
+    assert "Skipped 2 malformed line(s)" in caplog.text

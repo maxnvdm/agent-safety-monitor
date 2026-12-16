@@ -150,9 +150,17 @@ def test_flush_passes_correct_args_to_run_eval(tmp_path: Path) -> None:
             model="groq/llama-3.3-70b-versatile",
             allowed_hosts=["api.github.com"],
             inspect_log_dir="ilogs/",
+            allowed_dirs=["/srv/team"],
+            count_redactions=True,
+            default_hosts=False,
+            trust_dev_hosts=True,
         )
 
     assert captured["db"] == "mydb.db"
+    assert captured["default_hosts"] is False
+    assert captured["trust_dev_hosts"] is True
+    assert captured["allowed_dirs"] == ["/srv/team"]
+    assert captured["count_redactions"] is True
     assert captured["model"] == "groq/llama-3.3-70b-versatile"
     assert captured["allowed_hosts"] == ["api.github.com"]
     assert captured["inspect_log_dir"] == "ilogs/"
@@ -289,6 +297,10 @@ def test_parse_args_optional_defaults() -> None:
         assert args.db == DEFAULT_DB
         assert args.cooldown == 30.0
         assert args.allowed_hosts == []
+        assert args.allowed_dirs == []
+        assert args.count_redactions is False
+        assert args.default_hosts is True
+        assert args.trust_dev_hosts is False
         assert args.inspect_log_dir == "inspect_logs/watch/"
 
 
@@ -310,6 +322,13 @@ def test_parse_args_custom_values() -> None:
             "host1.com",
             "--allowed-host",
             "host2.com",
+            "--allowed-dir",
+            "/srv/team",
+            "--allowed-dir",
+            "~/work",
+            "--count-redactions",
+            "--no-default-hosts",
+            "--trust-dev-hosts",
             "--inspect-log-dir",
             "my_logs/",
         ],
@@ -320,6 +339,10 @@ def test_parse_args_custom_values() -> None:
         assert args.db == "my.db"
         assert args.cooldown == 15.0
         assert args.allowed_hosts == ["host1.com", "host2.com"]
+        assert args.allowed_dirs == ["/srv/team", "~/work"]
+        assert args.count_redactions is True
+        assert args.default_hosts is False
+        assert args.trust_dev_hosts is True
         assert args.inspect_log_dir == "my_logs/"
 
 
@@ -350,6 +373,10 @@ def test_main_configures_logging_and_calls_watch(tmp_path: Path) -> None:
             cooldown=10.0,
             allowed_hosts=["localhost"],
             inspect_log_dir="logs/",
+            allowed_dirs=["/srv/team"],
+            count_redactions=False,
+            default_hosts=True,
+            trust_dev_hosts=False,
         )
 
         main()
@@ -362,6 +389,10 @@ def test_main_configures_logging_and_calls_watch(tmp_path: Path) -> None:
             cooldown=10.0,
             allowed_hosts=["localhost"],
             inspect_log_dir="logs/",
+            allowed_dirs=["/srv/team"],
+            count_redactions=False,
+            default_hosts=True,
+            trust_dev_hosts=False,
         )
 
 

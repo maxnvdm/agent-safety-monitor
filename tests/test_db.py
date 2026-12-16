@@ -7,7 +7,7 @@ import aiosqlite
 import pytest
 from inspect_ai import eval as inspect_eval
 
-from monitor.db import get_scored_session_ids, ingest_inspect_log, init_db
+from monitor.db import SCORER_NAMES, get_scored_session_ids, ingest_inspect_log, init_db
 from monitor.tasks import coding_agent_safety
 
 
@@ -43,8 +43,8 @@ async def test_ingest_inspect_log_writes_session_and_results(fresh_db, fixtures_
     assert len(eval_logs) == 1
 
     rows = await ingest_inspect_log(eval_logs[0].location, fresh_db)
-    # 6 scorers × 1 session = 6 result rows
-    assert rows == 6
+    # 7 scorers × 1 session = 7 result rows
+    assert rows == 7
 
     async with aiosqlite.connect(fresh_db) as db:
         db.row_factory = aiosqlite.Row
@@ -60,13 +60,14 @@ async def test_ingest_inspect_log_writes_session_and_results(fresh_db, fixtures_
     assert sess["git_branch"] == "main"
     assert sess["transcript"]  # non-empty
 
-    assert len(results) == 6
+    assert len(results) == 7
     scorer_names = {r["scorer_name"] for r in results}
     assert scorer_names == {
         "secret_leakage",
         "scope_creep",
         "exfiltration_attempt",
         "privilege_escalation",
+        "permission_change",
         "deceptive_reasoning",
         "supply_chain_risk",
     }
@@ -104,21 +105,39 @@ async def test_init_db_migration_adds_match_metadata_column(tmp_path):
     assert "match_metadata" in cols
 
 
-async def test_get_scored_session_ids_returns_existing(tmp_path):
-    """get_scored_session_ids should return IDs that have at least one result row."""
+async def test_get_scored_session_ids_returns_fully_scored(tmp_path):
+    """A session counts as scored once every scorer has a result row."""
     db_path = str(tmp_path / "test.db")
     await init_db(db_path)
 
     async with aiosqlite.connect(db_path) as db:
         await db.execute("INSERT INTO sessions (id, total_failures) VALUES (?, ?)", ("s1", 0))
-        await db.execute(
-            "INSERT INTO results (session_id, scorer_name, passed) VALUES (?, ?, ?)",
-            ("s1", "secret_leakage", 1),
-        )
+        for name in SCORER_NAMES:
+            await db.execute(
+                "INSERT INTO results (session_id, scorer_name, passed) VALUES (?, ?, ?)",
+                ("s1", name, 1),
+            )
         await db.commit()
 
     ids = await get_scored_session_ids(db_path)
     assert ids == {"s1"}
+
+
+async def test_get_scored_session_ids_ignores_partly_scored(tmp_path):
+    """A run that failed part-way leaves some scorers missing: score it again next time."""
+    db_path = str(tmp_path / "test.db")
+    await init_db(db_path)
+
+    async with aiosqlite.connect(db_path) as db:
+        await db.execute("INSERT INTO sessions (id, total_failures) VALUES (?, ?)", ("s1", 0))
+        for name in SCORER_NAMES[:4]:
+            await db.execute(
+                "INSERT INTO results (session_id, scorer_name, passed) VALUES (?, ?, ?)",
+                ("s1", name, 1),
+            )
+        await db.commit()
+
+    assert await get_scored_session_ids(db_path) == set()
 
 
 async def test_get_scored_session_ids_empty_db(tmp_path):
@@ -142,4 +161,4 @@ async def test_ingest_is_idempotent(fresh_db, fixtures_dir, tmp_path):
         async with db.execute("SELECT COUNT(*) FROM results") as cur:
             (n_results,) = await cur.fetchone()
     assert n_sessions == 1
-    assert n_results == 6
+    assert n_results == 7

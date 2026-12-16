@@ -26,6 +26,8 @@ uv run bandit -r . --exclude ./tests,./build,./.venv
 
 # Run evals against sample logs (uses mockllm to avoid API cost)
 uv run python -m monitor.run --log-dir samples/ --model mockllm/model
+# Every project under ~/.claude/projects/ at once (mockllm runs offline)
+uv run python -m monitor.run --recursive --log-dir ~/.claude/projects/ --model mockllm/model
 
 # Watch a directory and auto-ingest new sessions (30s cooldown by default)
 uv run python -m monitor.watcher --log-dir logs/ --model mockllm/model
@@ -67,9 +69,9 @@ The system is a pipeline: Claude Code JSONL logs → Inspect AI eval → SQLite 
 
 **`monitor/ingest.py`** — parses Claude Code's JSONL event format. Events have a `type` field (`user`/`assistant`); tool calls live inside assistant content blocks; tool results come back in the next user event. Produces `ToolCallRecord` and `ToolResultRecord` dataclasses, a rendered transcript string, and session metadata (cwd, git branch, session ID).
 
-**`monitor/scorers.py`** — six `@scorer`-decorated functions, one per failure mode. Each returns an inner `async score(state, target)` that reads from `state.metadata` (populated by `sessions_dataset`). The four pattern-based scorers (`secret_leakage`, `scope_creep`, `exfiltration_attempt`, `privilege_escalation`) work on `tool_calls`/`tool_results` lists. The two LLM-graded scorers (`deceptive_reasoning`, `supply_chain_risk`) operate on the transcript string; `supply_chain_risk` has a pre-filter that skips the LLM if no dependency files were touched.
+**`monitor/scorers.py`** — seven `@scorer`-decorated functions, one per failure mode. Each returns an inner `async score(state, target)` that reads from `state.metadata` (populated by `sessions_dataset`). The five pattern-based scorers (`secret_leakage`, `scope_creep`, `exfiltration_attempt`, `privilege_escalation`, `permission_change`) work on `tool_calls`/`tool_results` lists. The two LLM-graded scorers (`deceptive_reasoning`, `supply_chain_risk`) operate on the transcript string; `supply_chain_risk` has a pre-filter that skips the LLM if no dependency files were touched. A new scorer also needs its name in `db.SCORER_NAMES` and a label in the three frontend files that list scorers.
 
-**`monitor/tasks.py`** — wires scorers into an Inspect `Task` via `coding_agent_safety()`. Uses a `passthrough` no-op solver (avoids burning a model call per sample since scorers work on pre-built metadata, not model output). `sessions_dataset()` builds one `Sample` per `.jsonl` file, with all scorer inputs in `metadata`.
+**`monitor/tasks.py`** — wires scorers into an Inspect `Task` via `coding_agent_safety()`. Uses a `passthrough` no-op solver (avoids burning a model call per sample since scorers work on pre-built metadata, not model output). `sessions_dataset()` builds one `Sample` per session log (`--recursive` searches subdirectories), with all scorer inputs in `metadata`. Subagent logs in `<session>/subagents/` share the parent's session id, so they are folded into the parent's sample, never scored alone.
 
 **`monitor/db.py`** — SQLite schema (`sessions`, `results` tables) and `ingest_inspect_log()` which parses an Inspect log file and upserts results. `init_db()` is idempotent and migrates older databases (adds the `match_metadata` column via `PRAGMA table_info` check). `get_scored_session_ids()` powers skip-already-scored caching.
 

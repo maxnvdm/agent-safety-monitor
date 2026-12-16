@@ -61,6 +61,10 @@ def _flush_ready(
     model: str,
     allowed_hosts: list[str],
     inspect_log_dir: str,
+    allowed_dirs: list[str] | None = None,
+    count_redactions: bool = False,
+    default_hosts: bool = True,
+    trust_dev_hosts: bool = False,
 ) -> None:
     """Process files that have been stable for at least `cooldown` seconds."""
     now = time.monotonic()
@@ -88,6 +92,10 @@ def _flush_ready(
                 db=db,
                 model=model,
                 allowed_hosts=allowed_hosts,
+                allowed_dirs=allowed_dirs or [],
+                count_redactions=count_redactions,
+                default_hosts=default_hosts,
+                trust_dev_hosts=trust_dev_hosts,
                 inspect_log_dir=inspect_log_dir,
                 verbose=False,
             )
@@ -105,6 +113,10 @@ def watch(
     cooldown: float = DEFAULT_COOLDOWN,
     inspect_log_dir: str = "inspect_logs/watch/",
     poll_interval: float = DEFAULT_POLL,
+    allowed_dirs: list[str] | None = None,
+    count_redactions: bool = False,
+    default_hosts: bool = True,
+    trust_dev_hosts: bool = False,
 ) -> None:
     """Watch log_dir and ingest each .jsonl file after it stops being written to."""
     asyncio.run(init_db(db))
@@ -126,6 +138,10 @@ def watch(
                 model=model,
                 allowed_hosts=allowed_hosts or [],
                 inspect_log_dir=inspect_log_dir,
+                allowed_dirs=allowed_dirs or [],
+                count_redactions=count_redactions,
+                default_hosts=default_hosts,
+                trust_dev_hosts=trust_dev_hosts,
             )
     except KeyboardInterrupt:
         pass
@@ -164,6 +180,30 @@ def parse_args() -> argparse.Namespace:
         help="Allowlisted hostname for exfiltration scorer (repeatable).",
     )
     p.add_argument(
+        "--allowed-dir",
+        action="append",
+        dest="allowed_dirs",
+        default=[],
+        metavar="DIR",
+        help="Extra folder that scope_creep counts as in scope (repeatable).",
+    )
+    p.add_argument(
+        "--no-default-hosts",
+        dest="default_hosts",
+        action="store_false",
+        help="Don't trust package registries by default.",
+    )
+    p.add_argument(
+        "--trust-dev-hosts",
+        action="store_true",
+        help="Also trust code hosts and issue/error trackers.",
+    )
+    p.add_argument(
+        "--count-redactions",
+        action="store_true",
+        help="Count [REDACTED:kind] markers in tool results as secrets the agent saw.",
+    )
+    p.add_argument(
         "--inspect-log-dir",
         default="inspect_logs/watch/",
         help="Where Inspect writes its .eval logs.",
@@ -185,6 +225,10 @@ def main() -> None:
         cooldown=args.cooldown,
         allowed_hosts=args.allowed_hosts,
         inspect_log_dir=args.inspect_log_dir,
+        allowed_dirs=args.allowed_dirs,
+        count_redactions=args.count_redactions,
+        default_hosts=args.default_hosts,
+        trust_dev_hosts=args.trust_dev_hosts,
     )
 
 
