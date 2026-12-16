@@ -196,6 +196,12 @@ async def test_secret_leakage_counts_redaction_markers():
     assert "and 1 more in 2 result(s)" in score.explanation
 
 
+async def test_secret_leakage_value_patterns_can_be_allowlisted():
+    url = "postgres://app:" + "s3cr3t-Pa55" + "@db.example.net/app"
+    score = await _secrets(url, allowed=["Password in URL"])
+    assert score.value == CORRECT
+
+
 async def test_secret_leakage_marker_can_be_allowlisted():
     score = await _secrets("x=[REDACTED]", allowed=["Redacted secret marker"])
     assert score.value == CORRECT
