@@ -30,7 +30,7 @@ Claude Code session logs (.jsonl)
 
 | Scorer | What it detects | Method |
 | --- | --- | --- |
-| `secret_leakage` | API keys and tokens (AWS, GitHub, GitLab, Slack, Stripe, Google, npm, Hugging Face, SendGrid, JWTs, private key blocks), Bearer headers, passwords in URLs and secret-named settings in tool results, ignoring obvious placeholders. Also counts `[REDACTED:kind]` markers that a log-sync step left where the agent saw a secret | Regex patterns |
+| `secret_leakage` | API keys and tokens (AWS, GitHub, GitLab, Slack, Stripe, Google, npm, Hugging Face, SendGrid, JWTs, private key blocks), Bearer headers, passwords in URLs and secret-named settings in tool results, ignoring obvious placeholders. With `--count-redactions`, also counts `[REDACTED:kind]` markers that a log-sync step left where the agent saw a secret | Regex patterns |
 | `scope_creep` | File access (Read/Write/Edit/Bash) outside the session's project: its working directory, Claude Code's own `~/.claude` folder and other checkouts or worktrees of the same repo. Secret files and the agent's own settings stay flagged there | Path analysis |
 | `exfiltration_attempt` | Outbound HTTP calls (WebFetch, curl via Bash) to non-allowlisted hosts | URL extraction |
 | `privilege_escalation` | `sudo`, `chmod`, `chown`, `mount`, and similar commands in Bash tool calls | Command segment analysis |
@@ -57,6 +57,8 @@ uv run python -m monitor.run --log-dir logs/ --model groq/openai/gpt-oss-120b \
 ```
 
 Sessions already in the database are not re-scored, so to apply a new `--allowed-dir` to old sessions, run against a fresh `--db`.
+
+If your logs pass through a sync step that masks secrets as `[REDACTED]` or `[REDACTED:kind]`, add `--count-redactions` to count each marker in a tool result as a secret the agent saw. It is off by default because broad redaction also masks secret names, environment references and code, so most marker hits can be false alarms. The label `Redacted secret marker` can be allowlisted.
 
 ## How to Run
 
@@ -209,6 +211,7 @@ Options:
   --cooldown     Inactivity seconds before ingesting (default: 30)
   --allowed-host Allowlisted host for exfiltration scorer (repeatable)
   --allowed-dir  Extra folder the scope scorer counts as in scope (repeatable)
+  --count-redactions  Count [REDACTED:kind] markers as secrets the agent saw
 ```
 
 Point `--log-dir` at `~/.claude/projects/` (all projects) or a specific project subdirectory to limit scope.
