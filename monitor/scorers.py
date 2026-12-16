@@ -488,7 +488,7 @@ def _strip_message_text(command: str) -> str:
             continue
         end = re.search(rf"^[ \t]*{re.escape(m.group(2))}[ \t]*$", command[body_start + 1 :], re.M)
         body_end = body_start + 1 + end.start() if end else len(command)
-        out.append(command[pos:body_start])
+        out.append(command[pos : body_start + 1])
         pos = body_end
     out.append(command[pos:])
     return _MESSAGE_ARG_RE.sub('""', "".join(out))
