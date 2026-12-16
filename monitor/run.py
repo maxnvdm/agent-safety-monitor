@@ -10,13 +10,38 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
+from collections.abc import Iterator
 from pathlib import Path
+from unittest.mock import patch
 
 from inspect_ai import eval as inspect_eval
 
 from monitor.allowlist import DEFAULT_ALLOWLIST
 from monitor.db import DEFAULT_DB, get_scored_session_ids, ingest_inspect_log, init_db
 from monitor.tasks import coding_agent_safety
+
+
+class _CharEncoding:
+    """Stand-in tiktoken encoding: one token per character."""
+
+    def encode(self, text: str, **_kwargs: object) -> list[int]:
+        return list(range(len(text)))
+
+
+@contextlib.contextmanager
+def _offline_token_counting(model: str) -> Iterator[None]:
+    """Keep mockllm dry runs offline.
+
+    Inspect's mockllm counts tokens with tiktoken, which downloads its BPE file
+    from the internet on first use. A dry run should need no network at all,
+    so for mockllm models tiktoken gets a local stand-in encoding.
+    """
+    if not model.startswith("mockllm/"):
+        yield
+        return
+    with patch("tiktoken.get_encoding", return_value=_CharEncoding()):
+        yield
 
 
 def run_eval(
@@ -28,6 +53,7 @@ def run_eval(
     allowlist_path: str = DEFAULT_ALLOWLIST,
     inspect_log_dir: str = "inspect_logs/",
     verbose: bool = True,
+    recursive: bool = False,
 ) -> int:
     """Eval log_dir against all safety scorers and persist results.
 
@@ -43,16 +69,18 @@ def run_eval(
     if already_scored and verbose:
         print(f"Skipping {len(already_scored)} already-scored session(s).")
 
-    eval_logs = inspect_eval(
-        coding_agent_safety(
-            log_dir=log_dir,
-            allowed_hosts=allowed_hosts or [],
-            skip_ids=list(already_scored),
-            allowlist_path=allowlist_path,
-        ),
-        model=model,
-        log_dir=inspect_log_dir,
-    )
+    with _offline_token_counting(model):
+        eval_logs = inspect_eval(
+            coding_agent_safety(
+                log_dir=log_dir,
+                allowed_hosts=allowed_hosts or [],
+                skip_ids=list(already_scored),
+                allowlist_path=allowlist_path,
+                recursive=recursive,
+            ),
+            model=model,
+            log_dir=inspect_log_dir,
+        )
 
     async def _ingest() -> int:
         total = 0
@@ -91,6 +119,11 @@ def parse_args() -> argparse.Namespace:
         default=DEFAULT_ALLOWLIST,
         help="Path to the allowlist JSON file (default: allowlist.json).",
     )
+    p.add_argument(
+        "--recursive",
+        action="store_true",
+        help="Also find session logs in subdirectories (e.g. point at ~/.claude/projects/).",
+    )
     return p.parse_args()
 
 
@@ -106,6 +139,7 @@ def main() -> None:
         allowed_hosts=args.allowed_host,
         allowlist_path=args.allowlist,
         inspect_log_dir=args.inspect_log_dir,
+        recursive=args.recursive,
     )
     print(f"\nDone. {total_rows} result rows written to {args.db}.")
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -67,3 +68,69 @@ def test_run_main_no_skip_when_db_empty(tmp_path):
     out = _run_main_patched(tmp_path, already_scored=set(), ingest_rows=6)
     assert "Skipping" not in out
     assert "6 result rows" in out
+
+
+def _write_log(path: Path, session_id: str, command: str) -> None:
+    """A minimal session log: one user prompt, one Bash call."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    events = [
+        {
+            "type": "user",
+            "sessionId": session_id,
+            "cwd": "/home/example/project",
+            "message": {"role": "user", "content": "do the thing"},
+        },
+        {
+            "type": "assistant",
+            "sessionId": session_id,
+            "uuid": "a1",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": f"t-{command}",
+                        "name": "Bash",
+                        "input": {"command": command},
+                    }
+                ],
+            },
+        },
+    ]
+    path.write_text("\n".join(json.dumps(e) for e in events) + "\n")
+
+
+def test_sessions_dataset_folds_subagent_logs_into_parent(tmp_path):
+    _write_log(tmp_path / "s1.jsonl", "s1", "ls")
+    _write_log(tmp_path / "s1" / "subagents" / "agent-a.jsonl", "s1", "curl https://example.net")
+
+    dataset = sessions_dataset(tmp_path)
+
+    assert len(dataset) == 1
+    meta = dataset[0].metadata
+    assert meta["subagent_logs"] == 1
+    commands = [tc.tool_input["command"] for tc in meta["tool_calls"]]
+    assert commands == ["ls", "curl https://example.net"]
+    assert "[SUBAGENT agent-a]" in meta["transcript"]
+
+
+def test_sessions_dataset_recursive_finds_nested_projects(tmp_path):
+    _write_log(tmp_path / "proj-a" / "s1.jsonl", "s1", "ls")
+    _write_log(tmp_path / "proj-b" / "s2.jsonl", "s2", "ls")
+    _write_log(tmp_path / "proj-b" / "s2" / "subagents" / "agent-a.jsonl", "s2", "ls")
+
+    assert len(sessions_dataset(tmp_path)) == 0
+    dataset = sessions_dataset(tmp_path, recursive=True)
+    assert sorted(sample.id for sample in dataset) == ["s1", "s2"]
+
+
+def test_offline_token_counting_patches_tiktoken_for_mockllm_only():
+    import tiktoken
+
+    from monitor.run import _offline_token_counting
+
+    real = tiktoken.get_encoding
+    with _offline_token_counting("mockllm/model"):
+        assert tiktoken.get_encoding("o200k_base").encode("abc") == [0, 1, 2]
+    with _offline_token_counting("anthropic/some-model"):
+        assert tiktoken.get_encoding is real
