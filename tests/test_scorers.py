@@ -229,7 +229,7 @@ async def test_exfiltration_flags_data_piped_to_curl():
     )
     score = await exfiltration_attempt()(s, None)
     assert score.value == INCORRECT
-    assert "paste.example.net" in score.explanation
+    assert score.metadata["host"] == "paste.example.net"
 
 
 async def test_exfiltration_flags_url_in_python_heredoc():
