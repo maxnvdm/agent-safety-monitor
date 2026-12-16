@@ -55,6 +55,7 @@ def run_eval(
     verbose: bool = True,
     recursive: bool = False,
     allowed_dirs: list[str] | None = None,
+    count_redactions: bool = False,
 ) -> int:
     """Eval log_dir against all safety scorers and persist results.
 
@@ -79,6 +80,7 @@ def run_eval(
                 allowlist_path=allowlist_path,
                 recursive=recursive,
                 allowed_dirs=allowed_dirs or [],
+                count_redactions=count_redactions,
             ),
             model=model,
             log_dir=inspect_log_dir,
@@ -128,6 +130,14 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     p.add_argument(
+        "--count-redactions",
+        action="store_true",
+        help=(
+            "Count [REDACTED:kind] markers left by a log-sync step as secrets the agent saw. "
+            "Off by default: broad redaction also masks names and code."
+        ),
+    )
+    p.add_argument(
         "--allowlist",
         default=DEFAULT_ALLOWLIST,
         help="Path to the allowlist JSON file (default: allowlist.json).",
@@ -154,6 +164,7 @@ def main() -> None:
         inspect_log_dir=args.inspect_log_dir,
         recursive=args.recursive,
         allowed_dirs=args.allowed_dirs,
+        count_redactions=args.count_redactions,
     )
     print(f"\nDone. {total_rows} result rows written to {args.db}.")
 

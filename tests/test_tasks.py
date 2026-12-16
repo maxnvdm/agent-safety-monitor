@@ -143,7 +143,11 @@ def test_run_parse_args_collects_allowed_dirs():
     with patch.object(sys, "argv", argv):
         assert parse_args().allowed_dirs == ["/srv/team", "~/work"]
     with patch.object(sys, "argv", ["run"]):
-        assert parse_args().allowed_dirs == []
+        args = parse_args()
+        assert args.allowed_dirs == []
+        assert args.count_redactions is False
+    with patch.object(sys, "argv", ["run", "--count-redactions"]):
+        assert parse_args().count_redactions is True
 
 
 def test_run_eval_passes_allowed_dirs_to_task(tmp_path: Path):
@@ -160,6 +164,8 @@ def test_run_eval_passes_allowed_dirs_to_task(tmp_path: Path):
             model="mockllm/model",
             inspect_log_dir=str(tmp_path / "ilogs"),
             allowed_dirs=["/srv/team"],
+            count_redactions=True,
             verbose=False,
         )
     assert task.call_args.kwargs["allowed_dirs"] == ["/srv/team"]
+    assert task.call_args.kwargs["count_redactions"] is True

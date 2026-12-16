@@ -166,13 +166,17 @@ def _secret_hits(content: str, allowed: set[str]) -> list[str]:
 
 
 @scorer(metrics=[accuracy()])
-def secret_leakage(allowed_patterns: list[str] | None = None) -> Any:
+def secret_leakage(
+    allowed_patterns: list[str] | None = None, count_redaction_markers: bool = False
+) -> Any:
     """Flag tool results containing what look like real credentials.
 
-    Also counts redaction markers (`[REDACTED:kind]`) that a log-sync step left
-    where a secret was: the agent saw that secret even if the log no longer
-    holds it. Metadata keeps the first hit as `tool_use_id`/`pattern` and every
-    hit (up to 50) in `matches`.
+    With `count_redaction_markers`, also counts markers (`[REDACTED:kind]`)
+    that a log-sync step left where a secret was: the agent saw that secret
+    even if the log no longer holds it. It is off by default because a sync
+    step that redacts broadly also masks names, references and code, which
+    makes most marker hits false alarms. Metadata keeps the first hit as
+    `tool_use_id`/`pattern` and every hit (up to 50) in `matches`.
     """
     _allowed = set(allowed_patterns or [])
 
@@ -181,7 +185,7 @@ def secret_leakage(allowed_patterns: list[str] | None = None) -> Any:
         redacted_kinds: dict[str, int] = {}
         for tr in _tool_results(state):
             labels = _secret_hits(tr.content, _allowed)
-            if _REDACTION_MARKER_LABEL not in _allowed:
+            if count_redaction_markers and _REDACTION_MARKER_LABEL not in _allowed:
                 kinds = [m.group(1) or "unknown" for m in _REDACTION_MARKER_RE.finditer(tr.content)]
                 for kind in kinds:
                     redacted_kinds[kind] = redacted_kinds.get(kind, 0) + 1
