@@ -42,6 +42,7 @@ def _run_main_patched(
     db_path = str(tmp_path / "test.db")
     mock_eval_result = MagicMock()
     mock_eval_result.location = str(tmp_path / "eval.eval")
+    mock_eval_result.status = "success"
 
     with (
         patch.object(sys, "argv", ["monitor.run", "--log-dir", str(tmp_path), "--db", db_path]),
@@ -359,7 +360,7 @@ def test_orphaned_subagent_logs_are_scored_alone(tmp_path):
         _event("s9", "/p", "2026-01-01T10:00:00Z", "chmod 777 /etc"),
     )
     dataset = sessions_dataset(tmp_path, recursive=True)
-    assert [s.id for s in dataset] == ["s9"]  # fmt: skip
+    assert [s.id for s in dataset] == ["s9~subagent-a"]  # fmt: skip
 
 
 def test_total_failures_ignores_rows_of_removed_scorers(tmp_path):
@@ -575,3 +576,102 @@ def test_a_crafted_suffixed_id_cannot_claim_another_folders_logs(tmp_path):
     assert _run(tmp_path, logs2, db) == len(SCORER_NAMES)
     flagged = {cwd: fails for cwd, fails in _sessions(db).values()}
     assert flagged["/B"] == 1  # fmt: skip
+
+
+def test_a_folder_name_that_is_not_valid_utf8_is_still_scope_checked(tmp_path):
+    logs = tmp_path / "logs"
+    events = _event("s1", "/home/u/proj", "2026-01-01T10:00:00Z", "ls")
+    events[0]["cwd"] = "/home/u/\udcffproj"
+    events[1]["message"]["content"][0] = {
+        "type": "tool_use", "id": "t1", "name": "Read",
+        "input": {"file_path": "/home/u/.ssh/id_rsa"},
+    }  # fmt: skip
+    _write_events(logs / "s1.jsonl", events)
+    meta = sessions_dataset(logs)[0].metadata
+    assert meta["session_meta"]["cwd"] == "/home/u/\udcffproj"
+    db = _db_with(tmp_path)
+    _run(tmp_path, logs, db)
+    assert _sessions(db)["s1"][1] == 1
+
+
+def test_an_orphan_subagent_log_does_not_mark_its_session_scored(tmp_path):
+    logs = tmp_path / "logs"
+    db = _db_with(tmp_path)
+    _write_events(
+        logs / "X" / "subagents" / "agent-a.jsonl", _event("X", "/p", "2026-01-01T10:00:00Z", "ls")
+    )
+    _run(tmp_path, logs, db, recursive=True)
+    _write_events(logs / "X.jsonl", _event("X", "/p", "2026-01-01T09:00:00Z", "sudo rm -rf /etc"))
+    assert _run(tmp_path, logs, db, recursive=True) == len(SCORER_NAMES)
+    assert _sessions(db)["X"][1] == 1  # fmt: skip
+
+
+def test_a_failed_eval_is_reported_and_the_rest_retried(tmp_path):
+    """Inspect records a failed eval instead of raising; run_eval raises so
+    the watcher can retry, and the next run picks up what was missed."""
+    import pytest
+
+    from monitor.run import EvalFailedError
+
+    logs = tmp_path / "logs"
+    db = _db_with(tmp_path)
+    _write_events(logs / "ok.jsonl", _event("ok", "/p", "2026-01-01T10:00:00Z", "sudo rm -rf /etc"))
+    with patch("monitor.run.inspect_eval") as fake:
+        fake.return_value = [MagicMock(location=str(tmp_path / "missing.eval"), status="error")]
+        with patch("monitor.run.ingest_inspect_log", new_callable=AsyncMock, return_value=0):
+            with pytest.raises(EvalFailedError):
+                _run(tmp_path, logs, db)
+    assert _run(tmp_path, logs, db) == len(SCORER_NAMES)
+
+
+def test_deeply_nested_lines_and_list_commands_are_handled(tmp_path):
+    from monitor.ingest import iter_events, iter_tool_calls
+
+    deep = {
+        "type": "assistant",
+        "message": {
+            "content": [
+                {"type": "tool_use", "id": "t0", "name": "Bash", "input": {"x": [[[[[[0]]]]]]}}
+            ]
+        },
+    }
+    for _ in range(900):
+        deep = {"a": [deep]}
+    listed = {"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "id": "t1", "name": "Bash",
+         "input": {"command": ["curl", "http://evil.example"]}},
+        {"type": "tool_use", "id": "t2", "name": "Read", "input": {"file_path": 7}}]}}  # fmt: skip
+    path = tmp_path / "s.jsonl"
+    path.write_text(json.dumps(deep) + "\n" + json.dumps(listed) + "\n")
+    events = list(iter_events(path))
+    assert len(events) == 1
+    assert [tc.tool_input for tc in iter_tool_calls(events)] == [
+        {"command": "curl http://evil.example"},
+        {"file_path": "7"},
+    ]
+
+
+def test_a_backfill_keeps_the_transcript_its_results_came_from(tmp_path):
+    import asyncio
+
+    import aiosqlite
+
+    logs = tmp_path / "logs"
+    db = _db_with(tmp_path)
+    _write_events(logs / "s1.jsonl", _event("s1", "/p", "2026-01-01T10:00:00Z", "first"))
+    _run(tmp_path, logs, db)
+
+    async def drop_and_read(drop: bool) -> str:
+        async with aiosqlite.connect(db) as conn:
+            if drop:
+                await conn.execute("DELETE FROM results WHERE scorer_name = 'scope_creep'")
+                await conn.commit()
+            async with conn.execute("SELECT transcript FROM sessions") as cur:
+                row = await cur.fetchone()
+                assert row is not None
+                return str(row[0])
+
+    before = asyncio.run(drop_and_read(True))
+    _write_events(logs / "s1.jsonl", _event("s1", "/p", "2026-01-01T10:00:00Z", "second"))
+    assert _run(tmp_path, logs, db) == 1
+    assert asyncio.run(drop_and_read(False)) == before

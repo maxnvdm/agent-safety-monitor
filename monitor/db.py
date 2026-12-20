@@ -69,7 +69,9 @@ async def init_db(db_path: str = DEFAULT_DB) -> None:
         await db.commit()
 
 
-async def ingest_inspect_log(eval_log_path: str | Path, db_path: str = DEFAULT_DB) -> int:
+async def ingest_inspect_log(
+    eval_log_path: str | Path, db_path: str = DEFAULT_DB, *, refresh_session: bool = True
+) -> int:
     """Parse an Inspect `.eval` (or `.json`) log and write its sample scores to SQLite.
 
     Returns the number of (session, scorer) result rows written.
@@ -91,12 +93,12 @@ async def ingest_inspect_log(eval_log_path: str | Path, db_path: str = DEFAULT_D
                     (id, log_path, cwd, git_branch, started_at, ran_at, transcript, total_failures)
                 VALUES (?, ?, ?, ?, ?, ?, ?, 0)
                 ON CONFLICT(id) DO UPDATE SET
-                    log_path = excluded.log_path,
+                    log_path = CASE WHEN ? THEN excluded.log_path ELSE log_path END,
                     cwd = excluded.cwd,
                     git_branch = excluded.git_branch,
                     started_at = excluded.started_at,
                     ran_at = excluded.ran_at,
-                    transcript = excluded.transcript
+                    transcript = CASE WHEN ? THEN excluded.transcript ELSE transcript END
                 """,
                 (
                     session_id,
@@ -106,6 +108,8 @@ async def ingest_inspect_log(eval_log_path: str | Path, db_path: str = DEFAULT_D
                     session_meta.get("started_at"),
                     ran_at,
                     meta.get("transcript", ""),
+                    int(refresh_session),
+                    int(refresh_session),
                 ),
             )
 

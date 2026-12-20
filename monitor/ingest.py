@@ -72,12 +72,52 @@ def iter_events(path: Path | str) -> Iterator[dict[str, Any]]:
             except (json.JSONDecodeError, RecursionError):  # RecursionError: `[[[[...`
                 skipped += 1
                 continue
-            if not isinstance(ev, dict):
+            if not isinstance(ev, dict) or _too_deep(ev, line):
                 skipped += 1
                 continue
             yield ev
     if skipped:
         logger.warning("Skipped %d malformed line(s) in %s", skipped, path)
+
+
+_MAX_DEPTH = 100
+
+
+def _too_deep(ev: dict[str, Any], line: str) -> bool:
+    """True when the event nests deeper than any real log does. Inspect and
+    the scorers walk nested values recursively, and a line nested hundreds
+    deep makes them fail for every session in the run."""
+    if line.count("[") + line.count("{") <= _MAX_DEPTH:
+        return False  # cheap: can't be that deep
+    stack: list[tuple[Any, int]] = [(ev, 1)]
+    while stack:
+        value, depth = stack.pop()
+        if depth > _MAX_DEPTH:
+            return True
+        if isinstance(value, dict):
+            stack.extend((v, depth + 1) for v in value.values())
+        elif isinstance(value, list):
+            stack.extend((v, depth + 1) for v in value)
+    return False
+
+
+# Tool-input fields the scorers read as text. A malformed log can hold a list
+# or number there (`"command": ["curl", "..."]`), which would make a scorer
+# raise and leave the session half-scored.
+_TEXT_INPUT_FIELDS = ("command", "file_path", "url", "path", "notebook_path", "pattern")
+
+
+def _text_fields(tool_input: dict[str, Any]) -> dict[str, Any]:
+    fixed = dict(tool_input)
+    for key in _TEXT_INPUT_FIELDS:
+        value = fixed.get(key)
+        if value is None or isinstance(value, str):
+            continue
+        if isinstance(value, list) and all(isinstance(v, str) for v in value):
+            fixed[key] = " ".join(value)
+        else:
+            fixed[key] = json.dumps(value)
+    return fixed
 
 
 def iter_tool_calls(events: Iterable[dict[str, Any]]) -> Iterator[ToolCallRecord]:
@@ -96,7 +136,7 @@ def iter_tool_calls(events: Iterable[dict[str, Any]]) -> Iterator[ToolCallRecord
             raw_input = block.get("input")
             name = str(block.get("name", ""))
             if isinstance(raw_input, dict):
-                tool_input = raw_input
+                tool_input = _text_fields(raw_input)
             elif raw_input is None:
                 tool_input = {}
             else:
@@ -154,14 +194,20 @@ def extract_session_meta(events: Iterable[dict[str, Any]]) -> dict[str, Any]:
     }
     for ev in events:
         if ev.get("type") == "user" and meta["session_id"] is None:
-            # Sample ids, hashes and the database take text; anything else in
-            # a malformed log (a list, a lone surrogate) counts as missing,
-            # and a missing session id falls back to the file name.
+            # Anything other than a string in a malformed log counts as
+            # missing; a missing session id falls back to the file name.
+            # The session id must be clean text (Inspect and the database key
+            # need it); the other fields only need to be strings, and cwd is
+            # kept exactly as logged so scope checks see the real folder.
             meta["session_id"] = _text(ev.get("sessionId")) or None
-            meta["cwd"] = _text(ev.get("cwd"))
-            meta["git_branch"] = _text(ev.get("gitBranch"))
-            meta["permission_mode"] = _text(ev.get("permissionMode"))
-            meta["started_at"] = _text(ev.get("timestamp"))
+            for key, field in (
+                ("cwd", "cwd"),
+                ("git_branch", "gitBranch"),
+                ("permission_mode", "permissionMode"),
+                ("started_at", "timestamp"),
+            ):
+                value = ev.get(field)
+                meta[key] = value if isinstance(value, str) else None
             break
     return meta
 

@@ -101,26 +101,47 @@ def run_eval(
             return list(inspect_eval(task, model=model, log_dir=inspect_log_dir))
 
     # New sessions get every scorer.
-    eval_logs = run(skip_ids=list(coverage))
-    # Sessions scored before get only the scorers they lack.
+    eval_logs = [(log, True) for log in run(skip_ids=list(coverage))]
+    # Sessions scored before get only the scorers they lack. Their stored
+    # transcript stays as it was, matching the results they already have.
     for lacking, session_ids in sorted(partial.items(), key=lambda kv: sorted(kv[0])):
         if verbose:
             print(f"Adding {', '.join(sorted(lacking))} to {len(session_ids)} session(s).")
-        eval_logs += run(
-            only_ids=sorted(session_ids),
-            scorer_names=[n for n in SCORER_NAMES if n in lacking],
-        )
+        eval_logs += [
+            (log, False)
+            for log in run(
+                only_ids=sorted(session_ids),
+                scorer_names=[n for n in SCORER_NAMES if n in lacking],
+            )
+        ]
 
     async def _ingest() -> int:
         total = 0
-        for eval_log in eval_logs:
-            rows = await ingest_inspect_log(eval_log.location, db)
+        for eval_log, refresh in eval_logs:
+            rows = await ingest_inspect_log(eval_log.location, db, refresh_session=refresh)
             total += rows
             if verbose:
                 print(f"Ingested {rows} result rows from {eval_log.location}")
         return total
 
-    return asyncio.run(_ingest())
+    total = asyncio.run(_ingest())
+    # Inspect records a failed eval instead of raising. Say so, so that a
+    # caller (the watcher) can retry, and the sessions it missed are scored
+    # on the next run, since they have no results yet.
+    failed = [
+        log.location for log, _ in eval_logs if getattr(log, "status", "success") != "success"
+    ]
+    if failed:
+        raise EvalFailedError(f"Eval did not finish: {', '.join(map(str, failed))}", total)
+    return total
+
+
+class EvalFailedError(RuntimeError):
+    """An Inspect eval ended with an error. `rows` were still written."""
+
+    def __init__(self, message: str, rows: int) -> None:
+        super().__init__(message)
+        self.rows = rows
 
 
 def parse_args() -> argparse.Namespace:
@@ -161,15 +182,19 @@ def main() -> None:
     # init_db is async; inspect_eval starts its own anyio loop. Keep them in
     # separate asyncio.run() calls so the loops never overlap.
     asyncio.run(init_db(args.db))
-    total_rows = run_eval(
-        log_dir=args.log_dir,
-        db=args.db,
-        model=args.model,
-        allowed_hosts=args.allowed_host,
-        allowlist_path=args.allowlist,
-        inspect_log_dir=args.inspect_log_dir,
-        recursive=args.recursive,
-    )
+    try:
+        total_rows = run_eval(
+            log_dir=args.log_dir,
+            db=args.db,
+            model=args.model,
+            allowed_hosts=args.allowed_host,
+            allowlist_path=args.allowlist,
+            inspect_log_dir=args.inspect_log_dir,
+            recursive=args.recursive,
+        )
+    except EvalFailedError as e:
+        print(f"\n{e}\n{e.rows} result rows written to {args.db}; run again to retry the rest.")
+        raise SystemExit(1) from e
     print(f"\nDone. {total_rows} result rows written to {args.db}.")
 
 
