@@ -5,8 +5,9 @@
 The pipeline is session JSONL ingestion (`monitor/`) to Inspect AI scoring,
 SQLite persistence, FastAPI (`api/`), and the Vue frontend (`frontend/`).
 Benchmarks live in `benchmark/`, synthetic fixtures in `tests/fixtures/` and
-`samples/`, and CI in `.github/workflows/`. Start durable documentation at
-[`docs/README.md`](docs/README.md).
+`samples/`, and CI in `.github/workflows/`. [`CLAUDE.md`](CLAUDE.md) has the detailed
+code map. If the two files disagree, fix both in the same PR. Start durable
+documentation at [`docs/README.md`](docs/README.md).
 
 ## Commands
 
@@ -17,10 +18,11 @@ uv run ruff check .
 uv run ruff format --check .
 uv run mypy .
 uv run bandit -r . --exclude ./tests,./build,./.venv
-cd frontend && pnpm install
-cd frontend && pnpm lint
-cd frontend && pnpm typecheck
-cd frontend && pnpm build
+uv run --with pip-audit pip-audit
+pnpm -C frontend install
+pnpm -C frontend lint
+pnpm -C frontend typecheck
+pnpm -C frontend build
 ```
 
 Run the smallest relevant set while iterating and the affected CI-equivalent

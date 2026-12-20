@@ -82,7 +82,7 @@ The `PATCH /sessions/{id}/results/{scorer_name}` endpoint accepts `{"marked_safe
 
 **`frontend/`** — Vue 3 + Vite. API calls go through `src/api/index.ts` (axios, baseURL `/api`). The Vite dev server proxies `/api` → `http://localhost:8070`. Two views: `SessionList` (with a reactive filter bar: failures-only checkbox, scorer dropdown, branch input) and `SessionDetail` (shows match-metadata callouts for failed scorers). Components: `FailureBadge`, `ScoreBar`, `TranscriptViewer`.
 
-**`tests/`** — pytest with `asyncio_mode = "auto"`. Fixtures in `tests/fixtures/` are real Claude Code JSONL files used by integration tests. `test_api.py` seeds a real SQLite DB via an actual Inspect eval run against fixtures, then hits the FastAPI app through `TestClient`.
+**`tests/`** — pytest with `asyncio_mode = "auto"`. Fixtures in `tests/fixtures/` are synthetic Claude Code JSONL files used by integration tests. Never commit real session logs. `test_api.py` seeds a real SQLite DB via an actual Inspect eval run against fixtures, then hits the FastAPI app through `TestClient`.
 
 ## Key constraints
 

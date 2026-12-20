@@ -33,8 +33,8 @@ body:
     attributes:
       label: Acceptance criteria
       description: Provide a checkable list of conditions for completion.
-      value: |
-        - [ ]
+      placeholder: |
+        - [ ] The observable condition that shows the task is done
     validations:
       required: true
   - type: textarea

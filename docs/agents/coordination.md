@@ -4,12 +4,12 @@ GitHub issues and pull requests are the coordination system of record. Chat tran
 
 ## Work lifecycle
 
-1. Begin with an issue containing objective, scope, acceptance criteria, and validation. Add it to the portfolio Project and set Stage.
+1. Begin with an issue containing objective, scope, acceptance criteria, and validation. Add it to the Development Portfolio GitHub Project (owner `maxnvdm`) and set Stage.
 2. Claim it by assignment where possible and a comment naming the branch/worktree and intended files. Set Stage to `In progress`.
 3. Use one branch and one worktree per issue. Do not share a dirty worktree.
 4. Keep scope narrow; create another issue for adjacent work. Check active issues and PRs before overlapping files.
 5. Link the PR, record validation, and set Stage to `Review`. Do not self-merge unless explicitly authorized.
-6. When pausing or finishing, comment with state, decisions, changed files, validation, risks, and exact next action; set Stage to `Blocked` or `Done`.
+6. When pausing or finishing, comment with state, decisions, changed files, validation, risks, and exact next action. Keep Stage `In progress` for a pause that is not blocked. Set `Blocked` only when outside input is needed. Set `Done` only after the PR is merged.
 
 ## Durable knowledge
 

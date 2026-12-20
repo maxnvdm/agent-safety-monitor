@@ -14,8 +14,8 @@ Closes #
 
 ## Validation
 
-| Check | Result |
-|---|---|
+| Check                   | Result                     |
+| ----------------------- | -------------------------- |
 | `command or inspection` | pass/fail/not run — reason |
 
 ## Risk and rollout

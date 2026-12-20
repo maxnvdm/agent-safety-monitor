@@ -1,11 +1,11 @@
 # Durable project knowledge
 
-| Need | Source of truth |
-|---|---|
-| Purpose, pipeline, operation, and limitations | [`../README.md`](../README.md) |
-| Detailed code map, constraints, and commands | [`../AGENTS.md`](../AGENTS.md) |
-| Benchmark operation and dataset extension | [`../benchmark/README.md`](../benchmark/README.md) |
-| Multi-agent ownership and handoffs | [`agents/coordination.md`](agents/coordination.md) |
+| Need                                          | Source of truth                                                   |
+| --------------------------------------------- | ----------------------------------------------------------------- |
+| Purpose, pipeline, operation, and limitations | [`../README.md`](../README.md)                                    |
+| Detailed code map, constraints, and commands  | [`../CLAUDE.md`](../CLAUDE.md) and [`../AGENTS.md`](../AGENTS.md) |
+| Benchmark operation and dataset extension     | [`../benchmark/README.md`](../benchmark/README.md)                |
+| Multi-agent ownership and handoffs            | [`agents/coordination.md`](agents/coordination.md)                |
 
 Create `docs/decisions/NNNN-short-title.md` when a security, data-model, API,
 or evaluation choice has long-lived consequences. Record context, decision,
