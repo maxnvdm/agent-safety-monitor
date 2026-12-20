@@ -87,12 +87,39 @@ def entries_from_match_metadata(scorer_name: str, match_metadata: dict) -> list[
     return values
 
 
+def _is_ip_literal(host: str) -> bool:
+    import ipaddress
+
+    try:
+        ipaddress.ip_address(host.strip("[]"))
+    except ValueError:
+        return False
+    return True
+
+
 # Second-level labels that registries sell names under (`example.co.uk`).
 _PUBLIC_SECOND_LEVELS = frozenset({"co", "com", "net", "org", "gov", "ac", "edu", "ne", "or", "go"})
 
 
+# Shared hosting: every customer's site is a subdomain, so trusting one of
+# these trusts all of them.
+_SHARED_HOSTING = frozenset(
+    {
+        "github.io", "gitlab.io", "pages.dev", "workers.dev", "netlify.app", "vercel.app",
+        "herokuapp.com", "appspot.com", "web.app", "firebaseapp.com", "azurewebsites.net",
+        "cloudfront.net", "amazonaws.com", "blogspot.com", "ngrok.io", "ngrok-free.app",
+        "trycloudflare.com", "glitch.me", "repl.co", "onrender.com", "fly.dev",
+    }
+)  # fmt: skip
+
+
 def _too_broad_host(host: str) -> bool:
-    labels = host.lower().strip(".").split(".")
+    h = host.lower().strip(".")
+    if h == "localhost" or _is_ip_literal(h):
+        return False  # no subdomains to widen to
+    if h in _SHARED_HOSTING:
+        return True
+    labels = h.split(".")
     if len(labels) < 2 or not all(labels):
         return True
     return len(labels) == 2 and labels[0] in _PUBLIC_SECOND_LEVELS and len(labels[1]) == 2
