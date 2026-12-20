@@ -158,6 +158,13 @@ async def get_scorer_coverage(db_path: str = DEFAULT_DB) -> dict[str, set[str]]:
     return coverage
 
 
+async def get_session_cwds(db_path: str = DEFAULT_DB) -> dict[str, str]:
+    """Map each session ID in the database to the folder it was scored with."""
+    async with aiosqlite.connect(db_path) as db:
+        async with db.execute("SELECT id, COALESCE(cwd, '') FROM sessions") as cur:
+            return {row[0]: row[1] async for row in cur}
+
+
 async def get_scored_session_ids(
     db_path: str = DEFAULT_DB, scorer_names: tuple[str, ...] = SCORER_NAMES
 ) -> set[str]:

@@ -42,20 +42,30 @@ def _session_log_for(path: Path) -> Path:
     """
     if path.parent.name == "subagents":
         session_dir = path.parent.parent
-        return session_dir.parent / f"{session_dir.name}.jsonl"
+        parent = session_dir.parent / f"{session_dir.name}.jsonl"
+        if parent.is_file():
+            return parent
+        # No session log: the subagent log is scored on its own.
     return path
 
 
-def _copy_session(path: Path, dest: Path) -> None:
+def _copy_session(path: Path, dest: Path, root: Path) -> None:
     """Copy a session log and its subagent logs into `dest`, keeping the
-    layout `sessions_dataset` reads."""
+    layout `sessions_dataset` reads. Only regular files inside `root` (the
+    watched folder) are copied, so a link can't bring in a file from
+    elsewhere."""
+    dest.mkdir(parents=True, exist_ok=True)
     shutil.copy2(path, dest / path.name)
     sub_dir = path.parent / path.stem / "subagents"
-    if sub_dir.is_dir():
-        target = dest / path.stem / "subagents"
-        target.mkdir(parents=True, exist_ok=True)
-        for sub in sub_dir.glob("*.jsonl"):
+    if path.parent.name == "subagents" or not sub_dir.is_dir():
+        return
+    target = dest / path.stem / "subagents"
+    for sub in sub_dir.glob("*.jsonl"):
+        if sub.is_file() and sub.resolve().is_relative_to(root):
+            target.mkdir(parents=True, exist_ok=True)
             shutil.copy2(sub, target / sub.name)
+        else:
+            logger.warning("Not copying %s: not a file in the watched folder", sub)
 
 
 class _SessionHandler(FileSystemEventHandler):
@@ -86,8 +96,12 @@ def _flush_ready(
     model: str,
     allowed_hosts: list[str],
     inspect_log_dir: str,
+    root: Path | None = None,
 ) -> None:
-    """Process files that have been stable for at least `cooldown` seconds."""
+    """Process files that have been stable for at least `cooldown` seconds.
+
+    `root` is the watched folder: subagent logs that resolve outside it are
+    not copied (by default, each session's own folder)."""
     now = time.monotonic()
     ready = [p for p, t in list(pending.items()) if now - t >= cooldown]
     if not ready:
@@ -96,20 +110,32 @@ def _flush_ready(
     for p in ready:
         pending.pop(p, None)
 
-    existing = [p for p in ready if p.exists()]
+    existing = [
+        p for p in ready if p.is_file() and (root is None or p.resolve().is_relative_to(root))
+    ]
     if not existing:
         return
 
     with tempfile.TemporaryDirectory(prefix="asm_watch_") as tmpdir:
         tmp = Path(tmpdir)
-        for path in existing:
-            _copy_session(path, tmp)
+        copied = []
+        for i, path in enumerate(existing):
+            # One folder per log, so two projects' `<id>.jsonl` don't collide.
+            try:
+                _copy_session(path, tmp / str(i), root or path.parent.resolve())
+            except OSError:
+                logger.exception("Could not copy %s; skipping it", path)
+                continue
+            copied.append(path)
+        if not copied:
+            return
 
-        names = [p.name for p in existing]
-        logger.info("Processing %d session(s): %s", len(existing), names)
+        names = [p.name for p in copied]
+        logger.info("Processing %d session(s): %s", len(copied), names)
         try:
             rows = run_eval(
                 log_dir=str(tmp),
+                recursive=True,
                 db=db,
                 model=model,
                 allowed_hosts=allowed_hosts,
@@ -141,17 +167,23 @@ def watch(
     observer.start()
 
     logger.info("Watching %s  model=%s  cooldown=%gs  db=%s", log_dir, model, cooldown, db)
+    root = Path(log_dir).resolve()
     try:
         while True:
             time.sleep(poll_interval)
-            _flush_ready(
-                pending,
-                cooldown=cooldown,
-                db=db,
-                model=model,
-                allowed_hosts=allowed_hosts or [],
-                inspect_log_dir=inspect_log_dir,
-            )
+            try:
+                _flush_ready(
+                    pending,
+                    cooldown=cooldown,
+                    db=db,
+                    model=model,
+                    allowed_hosts=allowed_hosts or [],
+                    inspect_log_dir=inspect_log_dir,
+                    root=root,
+                )
+            except Exception:
+                # One bad batch must not stop the watcher.
+                logger.exception("Batch failed; watching on")
     except KeyboardInterrupt:
         pass
     finally:

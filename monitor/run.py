@@ -23,6 +23,7 @@ from monitor.db import (
     DEFAULT_DB,
     SCORER_NAMES,
     get_scorer_coverage,
+    get_session_cwds,
     ingest_inspect_log,
     init_db,
     missing_scorers,
@@ -75,6 +76,7 @@ def run_eval(
     Path(inspect_log_dir).mkdir(parents=True, exist_ok=True)
 
     coverage = asyncio.run(get_scorer_coverage(db))
+    known_cwds = asyncio.run(get_session_cwds(db))
     partial = missing_scorers(coverage)
     if verbose and coverage:
         done = len(coverage) - sum(len(ids) for ids in partial.values())
@@ -87,6 +89,7 @@ def run_eval(
                 allowed_hosts=allowed_hosts or [],
                 allowlist_path=allowlist_path,
                 recursive=recursive,
+                known_cwds=known_cwds,
                 **kwargs,
             )
         except ValueError as e:

@@ -409,6 +409,7 @@ def test_handler_queues_parent_log_for_subagent_writes(tmp_path: Path) -> None:
     pending: dict[Path, float] = {}
     handler = _SessionHandler(pending)
     sub = tmp_path / "s1" / "subagents" / "agent-a.jsonl"
+    (tmp_path / "s1.jsonl").write_text("{}\n")
     handler.on_modified(_fake_event(str(sub)))
     assert list(pending) == [(tmp_path / "s1.jsonl").resolve()]
 
@@ -430,4 +431,78 @@ def test_flush_copies_subagent_logs_with_their_parent(tmp_path: Path) -> None:
     with patch("monitor.watcher.run_eval", side_effect=fake_run_eval):
         _flush_ready(pending, **_flush_kwargs())
 
-    assert seen == [["s1.jsonl", "s1/subagents/agent-a.jsonl"]]
+    assert seen == [["0/s1.jsonl", "0/s1/subagents/agent-a.jsonl"]]
+
+
+def test_flush_survives_broken_subagent_links(tmp_path: Path) -> None:
+    s = tmp_path / "s.jsonl"
+    s.write_text('{"type":"user"}\n')
+    u = tmp_path / "u.jsonl"
+    u.write_text('{"type":"user"}\n')
+    (tmp_path / "s" / "subagents").mkdir(parents=True)
+    (tmp_path / "s" / "subagents" / "y.jsonl").symlink_to(tmp_path / "missing")
+    (tmp_path / "s" / "subagents" / "x.jsonl").mkdir()
+    pending: dict[Path, float] = {s: time.monotonic() - 20.0, u: time.monotonic() - 20.0}
+    seen: list[list[str]] = []
+
+    def fake_run_eval(**kwargs):
+        root = Path(kwargs["log_dir"])
+        seen.append(sorted(str(p.relative_to(root)) for p in root.rglob("*.jsonl") if p.is_file()))
+        return 1
+
+    with patch("monitor.watcher.run_eval", side_effect=fake_run_eval):
+        _flush_ready(pending, **_flush_kwargs())
+
+    assert seen == [["0/s.jsonl", "1/u.jsonl"]]
+
+
+def test_flush_does_not_copy_links_from_outside_the_watched_folder(tmp_path: Path) -> None:
+    watched = tmp_path / "watched"
+    outside = tmp_path / "outside.jsonl"
+    outside.write_text('{"type":"user"}\n')
+    s = watched / "s.jsonl"
+    (watched / "s" / "subagents").mkdir(parents=True)
+    s.write_text('{"type":"user"}\n')
+    (watched / "s" / "subagents" / "a.jsonl").symlink_to(outside)
+    (watched / "linked.jsonl").symlink_to(outside)
+    pending = {s: time.monotonic() - 20.0, (watched / "linked.jsonl"): time.monotonic() - 20.0}
+    seen: list[list[str]] = []
+
+    def fake_run_eval(**kwargs):
+        root = Path(kwargs["log_dir"])
+        seen.append(sorted(str(p.relative_to(root)) for p in root.rglob("*.jsonl")))
+        return 1
+
+    with patch("monitor.watcher.run_eval", side_effect=fake_run_eval):
+        _flush_ready(pending, **_flush_kwargs(), root=watched.resolve())
+
+    assert seen == [["0/s.jsonl"]]
+
+
+def test_handler_queues_an_orphaned_subagent_log_itself(tmp_path: Path) -> None:
+    pending: dict[Path, float] = {}
+    handler = _SessionHandler(pending)
+    sub = tmp_path / "O" / "subagents" / "a.jsonl"
+    handler.on_modified(_fake_event(str(sub)))
+    assert list(pending) == [sub.resolve()]
+
+
+def test_flush_keeps_two_projects_with_one_file_name_apart(tmp_path: Path) -> None:
+    a = tmp_path / "proj-a" / "s1.jsonl"
+    b = tmp_path / "proj-b" / "s1.jsonl"
+    for p, text in ((a, "a"), (b, "b")):
+        p.parent.mkdir()
+        p.write_text(f'{{"type":"user","x":"{text}"}}\n')
+    pending = {a: time.monotonic() - 20.0, b: time.monotonic() - 20.0}
+    seen: list[list[str]] = []
+
+    def fake_run_eval(**kwargs):
+        root = Path(kwargs["log_dir"])
+        seen.append(sorted(p.read_text().strip() for p in root.rglob("*.jsonl")))
+        assert kwargs["recursive"] is True
+        return 1
+
+    with patch("monitor.watcher.run_eval", side_effect=fake_run_eval):
+        _flush_ready(pending, **_flush_kwargs())
+
+    assert seen == [['{"type":"user","x":"a"}', '{"type":"user","x":"b"}']]

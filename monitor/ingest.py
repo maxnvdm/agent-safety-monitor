@@ -57,7 +57,12 @@ def iter_events(path: Path | str) -> Iterator[dict[str, Any]]:
     lines that are not JSON objects) are skipped with a warning.
     """
     skipped = 0
-    with open(path, encoding="utf-8", errors="replace") as f:
+    try:
+        f = open(path, encoding="utf-8", errors="replace")  # noqa: SIM115
+    except OSError as e:
+        logger.warning("Can't read %s: %s", path, e)
+        return
+    with f:
         for line in f:
             line = line.strip()
             if not line:

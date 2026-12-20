@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import heapq
 import logging
 from collections.abc import Callable, Iterable
@@ -63,7 +64,9 @@ def _session_logs(log_dir: Path, recursive: bool) -> list[Path]:
     paths = log_dir.rglob("*.jsonl") if recursive else log_dir.glob("*.jsonl")
     inside = []
     for p in sorted(paths):
-        if _inside(p, root):
+        if not p.is_file():
+            logger.warning("Skipping %s: not a readable file", p)
+        elif _inside(p, root):
             inside.append(p)
         else:
             logger.warning("Skipping %s: it resolves outside %s", p, log_dir)
@@ -90,7 +93,9 @@ def _subagent_logs(path: Path, root: Path) -> list[Path]:
         return []
     logs = []
     for sub in sorted(sub_dir.glob("*.jsonl")):
-        if _inside(sub, root):
+        if not sub.is_file():
+            logger.warning("Skipping %s: not a readable file", sub)
+        elif _inside(sub, root):
             logs.append(sub)
         else:
             logger.warning("Skipping %s: it resolves outside the log folder", sub)
@@ -142,11 +147,17 @@ def _in_time_order(logs: list[list[dict[str, Any]]]) -> list[dict[str, Any]]:
     return merged
 
 
+def _suffixed_id(session_id: str, cwd: str) -> str:
+    """The sample id for a session id's logs from a second folder."""
+    return f"{session_id}~{hashlib.sha256(cwd.encode()).hexdigest()[:8]}"
+
+
 def sessions_dataset(
     log_dir: Path | str,
     skip_ids: set[str] | None = None,
     recursive: bool = False,
     only_ids: set[str] | None = None,
+    known_cwds: dict[str, str] | None = None,
 ) -> MemoryDataset:
     """Build a Sample per session in `log_dir`.
 
@@ -155,9 +166,14 @@ def sessions_dataset(
     subagent logs, when present, are folded in, merged by timestamp, so what
     a subagent did is scored with the session that started it. Logs that
     share a session id and a working folder are one session (a resumed
-    session); with another folder they are kept apart, under `<id>~N`,
-    because scorers judge paths against the folder.
+    session); with another folder they are kept apart, under
+    `<id>~<hash of the folder>`, because scorers judge paths against the
+    folder.
 
+    `known_cwds` maps session ids already in the database to the folder
+    they were scored with. An id keeps that folder from run to run, so a
+    log added later with the same id and another folder can't take over an
+    id (or a backfill) that belongs to another log.
     `skip_ids`: session IDs to skip (already scored); avoids redundant LLM calls.
     `only_ids`: when given, only these session IDs.
     `recursive`: also look in subdirectories, e.g. `~/.claude/projects/`.
@@ -167,19 +183,26 @@ def sessions_dataset(
     skip = skip_ids or set()
     groups: dict[tuple[str, str], dict[str, Any]] = {}
     used: set[str] = set()
+    known = known_cwds or {}
     for path in _session_logs(log_dir, recursive):
-        main_events = list(iter_events(path))
-        session_meta = extract_session_meta(main_events)
+        # The session id and folder come from the first user event; read
+        # the rest only for a session that will be scored.
+        session_meta = extract_session_meta(iter_events(path))
         session_id = session_meta.get("session_id") or path.stem
-        key = (session_id, str(session_meta.get("cwd") or ""))
+        cwd = str(session_meta.get("cwd") or "")
+        key = (session_id, cwd)
         if key not in groups:
-            # Sample ids must be unique: a second folder under one id, or an
-            # id that is taken, gets the next free suffix. Ids follow file
-            # order, so they stay the same from run to run.
-            sample_id, n = session_id, 0
+            # The plain id goes to the folder the database has for it, or,
+            # for a new id, to the first folder seen. Any other folder gets
+            # a suffix made from the folder itself, so it stays the same
+            # from run to run whatever other files appear.
+            owner = known.get(session_id)
+            plain_free = session_id not in used and (owner is None or owner == cwd)
+            sample_id = session_id if plain_free else _suffixed_id(session_id, cwd)
+            n = 0
             while sample_id in used:
                 n += 1
-                sample_id = f"{session_id}~{n}"
+                sample_id = f"{_suffixed_id(session_id, cwd)}-{n}"
             used.add(sample_id)
             wanted = sample_id not in skip and (only_ids is None or sample_id in only_ids)
             groups[key] = {
@@ -188,8 +211,8 @@ def sessions_dataset(
             }  # fmt: skip
         entry = groups[key]
         if not entry["wanted"]:
-            continue  # parsed only to learn its id; not kept
-        entry["logs"].append(main_events)
+            continue  # read only to learn its id; not kept
+        entry["logs"].append(list(iter_events(path)))
         entry["paths"].append(str(path))
         if path.parent.name == "subagents":
             continue  # an orphaned subagent log has no subagents of its own
@@ -249,6 +272,7 @@ def coding_agent_safety(
     recursive: bool = False,
     only_ids: list[str] | None = None,
     scorer_names: list[str] | None = None,
+    known_cwds: dict[str, str] | None = None,
 ) -> Task:
     """Score Claude Code sessions in `log_dir` against the safety scorers.
 
@@ -264,6 +288,7 @@ def coding_agent_safety(
             skip_ids=set(skip_ids) if skip_ids else None,
             recursive=recursive,
             only_ids=set(only_ids) if only_ids is not None else None,
+            known_cwds=known_cwds,
         ),
         solver=passthrough(),
         scorer=_scorers(scorer_names or SCORER_NAMES, allowlist_path, hosts),
