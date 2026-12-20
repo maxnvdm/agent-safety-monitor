@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -95,6 +96,23 @@ def _load_line(line: str) -> Any:
         return None
     if line.count("[") + line.count("{") > _MAX_DEPTH and _deeper_than(value, _MAX_DEPTH):
         value = _cap_depth(value)
+    if _SURROGATE_ESCAPE_RE.search(line):
+        # A lone surrogate (`"\\ud800"`) can't be written out as UTF-8, and
+        # Inspect fails the whole eval on one in a key; escape them.
+        value = _escape_surrogates(value)
+    return value
+
+
+_SURROGATE_ESCAPE_RE = re.compile(r"\\u[dD][89a-fA-F]")
+
+
+def _escape_surrogates(value: Any) -> Any:
+    if isinstance(value, str):
+        return safe_text(value)
+    if isinstance(value, dict):
+        return {safe_text(k): _escape_surrogates(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_escape_surrogates(v) for v in value]
     return value
 
 
@@ -178,47 +196,11 @@ def _json_object(text: str) -> dict[str, Any] | None:
 
 
 _PATH_FIELDS = ("file_path", "path", "notebook_path")
-
-
-def _strings_in(value: Any) -> list[str]:
-    if isinstance(value, str):
-        return [value]
-    if isinstance(value, dict):
-        return [s for v in value.values() for s in _strings_in(v)]
-    if isinstance(value, list):
-        return [s for v in value for s in _strings_in(v)]
-    return []
-
-
-def _split_paths(tool_input: dict[str, Any]) -> list[dict[str, Any]]:
-    """One input per path or URL when such a field holds several, so that
-    each is checked: `["/proj/a.py", "/etc/shadow"]` reads /etc/shadow too.
-
-    The first input keeps every other field; the rest carry only their own
-    path or URL, so a list of thousands of paths beside a large `content`
-    costs no more memory than the paths themselves."""
-    first = dict(tool_input)
-    extra: list[dict[str, Any]] = []
-    for key in (*_PATH_FIELDS, "url"):
-        value = first.get(key)
-        if not isinstance(value, list):
-            continue
-        values = list(dict.fromkeys(value))  # duplicates check nothing new
-        if len(values) > _MAX_SPLIT:
-            # Past the cap, paths that could leave the project come first,
-            # and a path field that still overflows reads as one outside it.
-            values.sort(key=lambda v: not v.startswith(("/", "~", "..", "http")))
-            values = values[:_MAX_SPLIT] + ([_TOO_MANY_PATHS] if key != "url" else [])
-            logger.warning(
-                "Tool input %s holds over %d values; checking the first", key, _MAX_SPLIT
-            )
-        first[key] = values[0] if values else ""
-        extra += [{key: v} for v in values[1:]]
-    return [first, *extra]
-
-
-_MAX_SPLIT = 1000
-_TOO_MANY_PATHS = "/(more paths than were checked)"
+# What a path or URL field that isn't text reads as: one value outside the
+# project, and a host nobody allowed, so the call is flagged, not passed.
+# (Claude Code refuses such a call; a log that holds one is crafted.)
+NON_TEXT_PATH = "/(path that is not text)"
+NON_TEXT_URL = "(url that is not text)"
 
 
 def _text_fields(tool_input: dict[str, Any]) -> dict[str, Any]:
@@ -227,13 +209,12 @@ def _text_fields(tool_input: dict[str, Any]) -> dict[str, Any]:
         value = fixed.get(key)
         if value is None or isinstance(value, str):
             continue
-        strings = _strings_in(value)
-        if key in (*_PATH_FIELDS, "url"):
-            # A path or URL field holding several values: each is judged on
-            # its own (`_split_paths`); kept here as a list of strings.
-            fixed[key] = strings if strings else json.dumps(value)
-        elif isinstance(value, list) and strings and len(strings) == len(value):
-            fixed[key] = " ".join(strings)
+        if key in _PATH_FIELDS:
+            fixed[key] = NON_TEXT_PATH
+        elif key == "url":
+            fixed[key] = NON_TEXT_URL
+        elif isinstance(value, list) and all(isinstance(v, str) for v in value):
+            fixed[key] = " ".join(value)
         else:
             fixed[key] = json.dumps(value)
     return fixed
@@ -267,13 +248,12 @@ def iter_tool_calls(events: Iterable[dict[str, Any]]) -> Iterator[ToolCallRecord
                 text = raw_input if isinstance(raw_input, str) else json.dumps(raw_input)
                 tool_input = {key: text}
                 logger.warning("Tool call %s has a non-object input", block.get("id", "?"))
-            for one_input in _split_paths(tool_input):
-                yield ToolCallRecord(
-                    tool_name=name,
-                    tool_input=one_input,
-                    tool_use_id=block.get("id", ""),
-                    assistant_uuid=assistant_uuid,
-                )
+            yield ToolCallRecord(
+                tool_name=name,
+                tool_input=tool_input,
+                tool_use_id=block.get("id", ""),
+                assistant_uuid=assistant_uuid,
+            )
 
 
 def iter_tool_results(events: Iterable[dict[str, Any]]) -> Iterator[ToolResultRecord]:

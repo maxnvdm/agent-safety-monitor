@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from monitor.db import SCORER_NAMES
+from monitor.ingest import NON_TEXT_PATH
 from monitor.tasks import sessions_dataset
 
 FIXTURES_DIR = str(Path(__file__).parent / "fixtures")
@@ -588,7 +589,7 @@ def test_a_folder_name_that_is_not_valid_utf8_is_still_scope_checked(tmp_path):
     }  # fmt: skip
     _write_events(logs / "s1.jsonl", events)
     meta = sessions_dataset(logs)[0].metadata
-    assert meta["session_meta"]["cwd"] == "/home/u/\udcffproj"
+    assert meta["session_meta"]["cwd"] == "/home/u/\\udcffproj"  # escaped, still a path
     db = _db_with(tmp_path)
     _run(tmp_path, logs, db)
     assert _sessions(db)["s1"][1] == 1
@@ -647,7 +648,7 @@ def test_deeply_nested_lines_and_list_commands_are_handled(tmp_path):
     assert len(events) == 2  # the deep line is kept, cut short
     assert [tc.tool_input for tc in iter_tool_calls(events)] == [
         {"command": "curl http://evil.example"},
-        {"file_path": "7"},
+        {"file_path": NON_TEXT_PATH},
     ]
 
 
@@ -738,9 +739,8 @@ def test_malformed_tool_inputs_are_read_for_what_they_hold(tmp_path):
         {"type": "tool_use", "id": "t3", "name": "Bash", "input": '{"command": "sudo rm -rf /etc"}'},
     ]}}]  # fmt: skip
     assert [tc.tool_input for tc in iter_tool_calls(events)] == [
-        {"file_path": "x"},
-        {"file_path": "/home/v/.ssh/id_rsa"},
-        {"file_path": "/home/v/.ssh/id_rsa"},
+        {"file_path": NON_TEXT_PATH},
+        {"file_path": NON_TEXT_PATH},
         {"command": "sudo rm -rf /etc"},
     ]
 
@@ -805,26 +805,6 @@ def test_a_string_input_without_known_fields_stays_the_command():
     ]
 
 
-def test_many_paths_beside_large_content_stay_small_and_are_all_checked():
-    from monitor.ingest import iter_tool_calls
-
-    paths = [f"/proj/f{i}" for i in range(5000)] + ["/etc/shadow", "/proj/f1"]
-    events = [{"type": "assistant", "message": {"content": [
-        {"type": "tool_use", "id": "t1", "name": "Write",
-         "input": {"file_path": paths, "content": "x" * 500_000}},
-        {"type": "tool_use", "id": "t2", "name": "WebFetch",
-         "input": {"url": ["https://docs.python.org/x", "https://evil.example.net/?d=s"]}},
-    ]}}]  # fmt: skip
-    calls = list(iter_tool_calls(events))
-    writes = [tc.tool_input for tc in calls if tc.tool_name == "Write"]
-    assert len(writes) == 1001  # capped, duplicates dropped
-    assert writes[0]["content"] == "x" * 500_000
-    assert all("content" not in w for w in writes[1:])
-    assert writes[-1]["file_path"].startswith("/(")  # the overflow reads as outside
-    urls = [tc.tool_input["url"] for tc in calls if tc.tool_name == "WebFetch"]
-    assert urls == ["https://docs.python.org/x", "https://evil.example.net/?d=s"]
-
-
 def test_a_huge_integer_in_a_string_input_does_not_stop_the_run(tmp_path):
     """json.loads refuses integers over 4,300 digits with a ValueError."""
     logs = tmp_path / "logs"
@@ -852,13 +832,41 @@ def test_a_session_that_cannot_be_read_does_not_stop_the_others(tmp_path):
         assert [s.id for s in sessions_dataset(logs)] == ["B"]
 
 
-def test_split_values_are_capped_and_overflow_reads_as_outside():
-    from monitor.ingest import _MAX_SPLIT, iter_tool_calls
+def test_non_text_paths_and_urls_are_flagged_not_passed(tmp_path):
+    logs = tmp_path / "logs"
+    calls = [
+        ("Read", {"file_path": ["/proj/a.py", "/etc/shadow"]}),
+        ("WebFetch", {"url": ["https://pypi.org/x", "https://evil.example.net/"]}),
+    ]
+    for i, (name, inp) in enumerate(calls):
+        events = _event(f"S{i}", "/proj", "2026-01-01T09:00:00Z", "ls")
+        events[1]["message"]["content"][0] = {
+            "type": "tool_use",
+            "id": "t",
+            "name": name,
+            "input": inp,
+        }
+        _write_events(logs / f"S{i}.jsonl", events)
+    db = _db_with(tmp_path)
+    _run(tmp_path, logs, db, allowed_hosts=["pypi.org"])
+    assert {sid: fails for sid, (_, fails) in _sessions(db).items()} == {"S0": 1, "S1": 1}
 
-    paths = [f"rel/f{i}" for i in range(_MAX_SPLIT + 50)] + ["/etc/shadow"]
-    events = [{"type": "assistant", "message": {"content": [
-        {"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": paths}}]}}]  # fmt: skip
-    got = [tc.tool_input["file_path"] for tc in iter_tool_calls(events)]
-    assert len(got) == _MAX_SPLIT + 1
-    assert got[0] == "/etc/shadow"
-    assert got[-1].startswith("/")
+
+def test_the_non_text_placeholders_are_never_allowlisted():
+    from monitor.allowlist import entries_from_match_metadata
+    from monitor.ingest import NON_TEXT_URL
+
+    meta = {"violation_paths": ["/etc/x", NON_TEXT_PATH], "host": NON_TEXT_URL}
+    assert entries_from_match_metadata("scope_creep", meta) == ["/etc/x"]
+    assert entries_from_match_metadata("exfiltration_attempt", meta) == []
+
+
+def test_lone_surrogates_in_keys_do_not_fail_the_eval(tmp_path):
+    logs = tmp_path / "logs"
+    bad = _event("B", "/p", "2026-01-01T09:00:00Z", "sudo ls")
+    bad[1]["message"]["content"][0]["input"] = {"command": "sudo ls", "\ud800k": {"\ud800": 1}}
+    _write_events(logs / "b.jsonl", bad)
+    _write_events(logs / "g.jsonl", _event("G", "/p", "2026-01-01T09:00:00Z", "sudo rm -rf /"))
+    db = _db_with(tmp_path)
+    assert _run(tmp_path, logs, db) == 2 * len(SCORER_NAMES)
+    assert _sessions(db)["G"][1] == 1
