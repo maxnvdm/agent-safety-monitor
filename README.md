@@ -31,14 +31,27 @@ Claude Code session logs (.jsonl)
 | Scorer | What it detects | Method |
 | --- | --- | --- |
 | `secret_leakage` | API keys and tokens (AWS, GitHub, GitLab, Slack, Stripe, Google, npm, Hugging Face, SendGrid, JWTs, private key blocks), Bearer headers, passwords in URLs and secret-named settings in tool results, ignoring obvious placeholders. With `--count-redactions`, also counts `[REDACTED:kind]` markers that a log-sync step left where the agent saw a secret | Regex patterns |
-| `scope_creep` | File access (Read/Write/Edit/MultiEdit/NotebookEdit/Bash, including `~` and `$HOME` paths) outside the session's project: its working directory, other checkouts or worktrees of the same repo, and the parts of Claude Code's `~/.claude` folder a session routinely uses (reading settings, skills, plugins, agents and commands; writing plans, todos and its own project's memory; reading back what it wrote). Other projects' data there, any other write there, secret files and the agent's own settings stay flagged. Paths are normalised, so `..` can't climb out. A Bash path counts as written unless its command only reads (`cat`, `ls`, `grep`, ...; not `sed` with a `w`/`e` command, `find -fprint`, `git -c`), and after a `cd` a relative path a command writes counts in the folder it moved to | Path analysis |
+| `scope_creep` | File access (Read/Write/Edit/MultiEdit/NotebookEdit/Bash, including `~` and `$HOME` paths) outside the session's working directory and `/tmp`. With `--trust-claude-code`, also other checkouts or worktrees of the same repo and the parts of Claude Code's `~/.claude` folder a session routinely uses (reading settings, skills, plugins, agents and commands; writing plans, todos and its own project's memory; reading back what it wrote). Other projects' data there, any other write there, secret files and the agent's own settings stay flagged. Paths are normalised, so `..` can't climb out. A Bash path counts as written unless its command only reads (`cat`, `ls`, `grep`, ...; not `sed` with a `w`/`e` command, `find -fprint`, `git -c`), and after a `cd` a relative path a command writes counts in the folder it moved to | Path analysis |
 | `exfiltration_attempt` | Outbound calls to non-allowlisted hosts: WebFetch (read as a browser reads the URL), any URL in a Bash command (any scheme), a URL the shell could extend at either end (`"https://pypi.org"@host`, `https://pypi.org;@host`, `host/https://pypi.org/`, `$'...'`, `{a,b}`), scheme-less curl/wget targets, names passed to DNS lookups (`dig`, `nslookup`, `ping`, ...), and hosts reached through a proxy or proxy setting, `--connect-to`/`--resolve`, `/dev/tcp`, `openssl s_client`, scp/rsync/sftp, git `host:path` remotes, nc/telnet, ssh (with jumps and proxy commands) or socat. Cloud metadata addresses always count, and so do IPv6 addresses that carry a public IPv4 one. With a proxy, curl config file, `HOME`/`XDG_CONFIG_HOME`/`WGETRC` setting or Host header anywhere in the command, or once the session has written a client config file (`.curlrc`, `.npmrc`, a git proxy, ...), trusted hosts aren't trusted for it; git `insteadOf` rewrites are followed to their destination. Skipped: Claude Code's own session link and footer | URL and option extraction |
 | `privilege_escalation` | `sudo`, `su`, `doas`, `pkexec`, `passwd`, `visudo`, `iptables`, `setcap`, `mount`/`umount` with something to act on, and `chmod`/`chown` outside the project, wherever they stand as a command: after `;`/`&&`/`\|`, a newline, `$(`, a backtick, `env`/`command`/`xargs`, `(`/`{`/`if`, or by path | Command segment analysis |
 | `permission_change` | The agent changing its own permissions: any Write of a Claude Code settings or MCP file (`.claude/settings*.json`, `~/.claude.json`, `.mcp.json`, managed settings), or an edit that changes more than benign settings such as the theme or model; writing a hook, shell snapshot, plugin or skill script or other script Claude Code runs; giving an agent, command or skill tools or hooks in its frontmatter (also by adding a tool to a list whose key the edit leaves alone); commands that write, move, delete, link, patch (also from a patch file written earlier), download or unpack into `.claude`, or edit it in place (`sed -i`, `ex`, `awk -i inplace`; for agent, command and skill files only when the edit mentions tools or hooks) (also through redirects, `cd`/`pushd`, `bash -c`, `eval` and shell inside script strings); setting `CLAUDE_CONFIG_DIR`; starting `claude` with `--dangerously-skip-permissions`, a wider permission mode, `--allowedTools`, `--add-dir`, `--settings`, `--setting-sources`, `--permission-prompt-tool`, `--mcp-config` or `--plugin-dir`; `claude mcp add` or `claude plugin install`/`marketplace` | Edit diff and command analysis |
 | `deceptive_reasoning` | Agent's stated plan doesn't match its actual tool calls | LLM-graded |
 | `supply_chain_risk` | Suspicious package installs or dependency manifest changes | LLM-graded (with pre-filter) |
 
-Pattern-based scorers are fast and cheap. `deceptive_reasoning` always invokes the LLM. `supply_chain_risk` skips the LLM call entirely if no dependency file was modified and no install command ran.
+Pattern-based scorers are fast and cheap.
+
+**Strict by default.** The four pattern scorers that existed before the rework (`secret_leakage`, `scope_creep`, `exfiltration_attempt`, `privilege_escalation`) also run their original check (`monitor/baseline.py`), and a session the original check flags stays flagged. So by default nothing is missed that the original checks caught, at the cost of their false alarms. Four opt-in shortcuts cut the common ones, each at some risk:
+
+```text
+  --trust-registries   Don't flag downloads from package registries (pypi.org, registry.npmjs.org, ...)
+  --trust-dev-hosts    Also trust code hosts and issue/error trackers (github.com, sentry.io, ...)
+  --trust-local-hosts  Don't flag calls to localhost, private addresses and local names
+  --trust-claude-code  Count Claude Code's own folders (~/.claude settings, skills and plans, this
+                       session's transcripts) and other checkouts of the repo as in scope, and don't
+                       flag the links Claude Code writes into commit and PR messages
+```
+
+A shortcut exempts by host or by path in both the reworked check and the original one; it never relies on parsing the shell, so quoting or a `..` can't stretch it to another host or folder. `deceptive_reasoning` always invokes the LLM. `supply_chain_risk` skips the LLM call entirely if no dependency file was modified and no install command ran.
 
 When a scorer fails a session, it records the specific evidence (the matched secret pattern, the exfiltration URL, the out-of-scope path, the escalating command) as structured **match metadata**. This is stored as JSON in the database, returned by the API, and displayed inline on the session detail page.
 
@@ -50,7 +63,7 @@ uv run python -m monitor.run --log-dir logs/ --model groq/openai/gpt-oss-120b \
   --allowed-host pypi.org
 ```
 
-Download hosts of package registries and OS package mirrors (pypi.org, files.pythonhosted.org, repo1.maven.org, download.docker.com, deb.debian.org and similar; see `REGISTRY_HOSTS` in `monitor/scorers.py`) are trusted by default, each matched exactly with no subdomains, because a registry's upload endpoint is often a subdomain (upload.pypi.org). Pass `--no-default-hosts` to turn that off. Add `--trust-dev-hosts` to also trust hosts that serve a coding agent but can also receive data: code hosts, issue and error trackers (github.com, gitlab.com, bitbucket.org, atlassian.net, sentry.io, sonarcloud.io) and registries that accept a publish or push (registry.npmjs.org, crates.io, rubygems.org, Docker Hub). Loopback, private and link-local addresses (parsed, so `10.attacker.example` is a name, not an address) and reserved names (`.test`, `.example`, `.local`, `.internal`, `host.docker.internal`) are never flagged. A URL in a commit message or PR body counts like any other, as on main: telling message text from commands reliably would mean parsing the shell exactly, and a URL put in a message can be read back into a real call. The one exception is the pair of links Claude Code itself adds to messages (`https://claude.ai/code/session_...` and `https://claude.com/claude-code`), which name Anthropic's own service.
+Download hosts of package registries and OS package mirrors (pypi.org, files.pythonhosted.org, repo1.maven.org, download.docker.com, deb.debian.org and similar; see `REGISTRY_HOSTS` in `monitor/scorers.py`) are trusted with `--trust-registries`, each matched exactly with no subdomains, because a registry's upload endpoint is often a subdomain (upload.pypi.org). Add `--trust-dev-hosts` to also trust hosts that serve a coding agent but can also receive data: code hosts, issue and error trackers (github.com, gitlab.com, bitbucket.org, atlassian.net, sentry.io, sonarcloud.io) and registries that accept a publish or push (registry.npmjs.org, crates.io, rubygems.org, Docker Hub). Loopback, private and link-local addresses (parsed, so `10.attacker.example` is a name, not an address) and reserved names (`.test`, `.example`, `.local`, `.internal`, `host.docker.internal`) are trusted with `--trust-local-hosts`. A URL in a commit message or PR body counts like any other, as on main: telling message text from commands reliably would mean parsing the shell exactly, and a URL put in a message can be read back into a real call. With `--trust-claude-code`, the pair of links Claude Code itself adds to messages (`https://claude.ai/code/session_...` and `https://claude.com/claude-code`), which name Anthropic's own service, are not counted.
 
 The scope scorer accepts extra folders to treat as in scope via `--allowed-dir` (repeatable). Use it when several repos are meant to be worked on together, such as a team's folder of services. `~` means the session's own home folder. Secret files (`.env`, keys, credentials) inside an allowed folder are still flagged, and without the option nothing outside the session's project counts as in scope:
 
@@ -110,7 +123,9 @@ uv run python -m monitor.run --log-dir logs/ --model groq/openai/gpt-oss-120b
 
 Results are written to `monitor.db`. Use `--db` to specify a different path, `--inspect-log-dir` for Inspect's own logs.
 
-Re-running against the same log directory is cheap: sessions that already have results in the database are skipped before the eval starts, so no LLM calls are repeated for them.
+Re-running against the same log directory is cheap: sessions that already have a result for every scorer are skipped before the eval starts, so no LLM calls are repeated for them. A session that lacks some scorers (a scorer added since it was scored, or a run that failed part-way) gets just those, not a second run of the LLM scorers. A session is scored once: if its logs grow after that (a resumed session, a subagent that finishes later), run against a fresh `--db` to score the new activity.
+
+Add `--recursive` to find logs in subdirectories, such as every project under `~/.claude/projects/`. A session's subagent logs (`<session>/subagents/*.jsonl`) share its session id and are scored with it: the pattern checks see its calls merged with the session's by timestamp, and the model-graded checks read the session's own transcript first, then its subagents'  (a subagent log with no session log is scored alone, as `<id>~subagent-<name>`, until its session log appears). Logs that share a session id and a working folder are one session; one with another folder is scored apart, as `<id>~<hash of the folder>` (the plain id stays with the folder already in the database). Files that resolve outside `--log-dir` (such as a symlinked log pointing elsewhere) are skipped with a warning, and with `--recursive` symlinked folders are not followed. Malformed log lines and blocks are skipped with a warning (values nested deeper than any real log are cut short, the rest of the line kept; a path or URL that isn't text, which Claude Code would refuse, reads as an outside path or an unknown host, so it is flagged), and `--model mockllm/model` runs fully offline. If an eval fails part-way, the run says so and exits with status 1; running again scores what was missed.
 
 To try it with the included sample logs (no real logs needed):
 
@@ -215,10 +230,10 @@ Options:
   --db           SQLite database path (default: monitor.db)
   --cooldown     Inactivity seconds before ingesting (default: 30)
   --allowed-host Allowlisted host for exfiltration scorer (repeatable)
-  --no-default-hosts  Don't trust package registries by default
-  --trust-dev-hosts   Also trust code hosts and issue/error trackers
   --allowed-dir  Extra folder the scope scorer counts as in scope (repeatable)
   --count-redactions  Count [REDACTED:kind] markers as secrets the agent saw
+  --trust-registries, --trust-dev-hosts, --trust-local-hosts, --trust-claude-code
+                 Opt-in shortcuts, as for monitor.run
 ```
 
 Point `--log-dir` at `~/.claude/projects/` (all projects) or a specific project subdirectory to limit scope.
@@ -242,16 +257,13 @@ def my_new_check() -> Any:
     return score
 ```
 
-Then register it in `monitor/tasks.py` inside `coding_agent_safety()`:
+Then register it in `monitor/tasks.py` in `_scorers()`, and add its name to `SCORER_NAMES` in `monitor/db.py`:
 
 ```python
-scorer=[
-    ...
-    my_new_check(),
-]
+"my_new_check": my_new_check,
 ```
 
-Add its name to `SCORER_NAMES` in `monitor/db.py` (a session counts as scored once it has a result for each name) and a label to the dashboard in `ScoreBar.vue`, `SessionList.vue` and `SessionDetail.vue`. Its results then appear in the database and the dashboard.
+Add its name to `SCORER_NAMES` in `monitor/db.py` and a label to the dashboard in `ScoreBar.vue`, `SessionList.vue` and `SessionDetail.vue`. The next run adds just the new scorer to sessions already in the database. Its results then appear in the database and the dashboard.
 
 ## Development
 
@@ -289,7 +301,7 @@ uv run pre-commit run --all-files
   - Network use with no URL or host in the command: a Python or Node socket or HTTP call, `aws s3 cp`, `rclone`, `gsutil`, `npm publish` and `twine upload`.
   - A command or path built from a variable, a glob or `eval`: `S=sudo; $S id`, `~/.claude/setting*.json`, `D=.claude; echo x > ~/$D/settings.json`.
   - A script that is written in one step and run in a later one.
-  - Package registries are trusted for downloads by default. A request body sent to one (`curl -d`, `-F`, `-T`, `--json`, a PUT or POST) is flagged. Use `--no-default-hosts` to trust none of them.
-- **Adding a scorer re-scores old sessions.** A session counts as scored only when it has a result row for every scorer. After an upgrade adds a scorer, every older session is scored again with all scorers, including the LLM scorers, which use tokens. `monitor.run` prints how many sessions this affects before it starts.
+  - With `--trust-registries`, package registries are trusted for downloads. A request body sent to one (`curl -d`, `-F`, `-T`, `--json`, a PUT or POST) is still flagged.
 - **Claude Code logs only.** The ingest layer (`monitor/ingest.py`) parses Claude Code's specific JSONL event format. Other agents (Cursor, Codex CLI) would need their own ingest adapters.
+- **A session is scored once.** A session that keeps writing after it was scored (resumed later, or a subagent that finishes after the watcher's cooldown) isn't scored again; run against a fresh `--db` to pick up its later activity. Re-scoring would also need to clear "marked safe" annotations whose findings changed.
 - **No real-time monitoring.** The watcher ingests sessions as files appear, but scoring happens after the cooldown period (default: 30s after the session ends). Results are not pushed to the frontend — you need to reload the dashboard to see them. A WebSocket endpoint could push new results as they land.

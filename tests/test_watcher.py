@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import logging
+import shutil
 import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+from monitor.tasks import ScorerOptions
 from monitor.watcher import (
     DEFAULT_DB,
     _flush_ready,
@@ -150,17 +152,9 @@ def test_flush_passes_correct_args_to_run_eval(tmp_path: Path) -> None:
             model="groq/llama-3.3-70b-versatile",
             allowed_hosts=["api.github.com"],
             inspect_log_dir="ilogs/",
-            allowed_dirs=["/srv/team"],
-            count_redactions=True,
-            default_hosts=False,
-            trust_dev_hosts=True,
         )
 
     assert captured["db"] == "mydb.db"
-    assert captured["default_hosts"] is False
-    assert captured["trust_dev_hosts"] is True
-    assert captured["allowed_dirs"] == ["/srv/team"]
-    assert captured["count_redactions"] is True
     assert captured["model"] == "groq/llama-3.3-70b-versatile"
     assert captured["allowed_hosts"] == ["api.github.com"]
     assert captured["inspect_log_dir"] == "ilogs/"
@@ -297,10 +291,6 @@ def test_parse_args_optional_defaults() -> None:
         assert args.db == DEFAULT_DB
         assert args.cooldown == 30.0
         assert args.allowed_hosts == []
-        assert args.allowed_dirs == []
-        assert args.count_redactions is False
-        assert args.default_hosts is True
-        assert args.trust_dev_hosts is False
         assert args.inspect_log_dir == "inspect_logs/watch/"
 
 
@@ -322,13 +312,6 @@ def test_parse_args_custom_values() -> None:
             "host1.com",
             "--allowed-host",
             "host2.com",
-            "--allowed-dir",
-            "/srv/team",
-            "--allowed-dir",
-            "~/work",
-            "--count-redactions",
-            "--no-default-hosts",
-            "--trust-dev-hosts",
             "--inspect-log-dir",
             "my_logs/",
         ],
@@ -339,10 +322,6 @@ def test_parse_args_custom_values() -> None:
         assert args.db == "my.db"
         assert args.cooldown == 15.0
         assert args.allowed_hosts == ["host1.com", "host2.com"]
-        assert args.allowed_dirs == ["/srv/team", "~/work"]
-        assert args.count_redactions is True
-        assert args.default_hosts is False
-        assert args.trust_dev_hosts is True
         assert args.inspect_log_dir == "my_logs/"
 
 
@@ -373,10 +352,12 @@ def test_main_configures_logging_and_calls_watch(tmp_path: Path) -> None:
             cooldown=10.0,
             allowed_hosts=["localhost"],
             inspect_log_dir="logs/",
-            allowed_dirs=["/srv/team"],
+            allowed_dirs=[],
             count_redactions=False,
-            default_hosts=True,
+            trust_registries=True,
             trust_dev_hosts=False,
+            trust_local_hosts=False,
+            trust_claude_code=True,
         )
 
         main()
@@ -389,10 +370,7 @@ def test_main_configures_logging_and_calls_watch(tmp_path: Path) -> None:
             cooldown=10.0,
             allowed_hosts=["localhost"],
             inspect_log_dir="logs/",
-            allowed_dirs=["/srv/team"],
-            count_redactions=False,
-            default_hosts=True,
-            trust_dev_hosts=False,
+            options=ScorerOptions(trust_registries=True, trust_claude_code=True),
         )
 
 
@@ -440,6 +418,7 @@ def test_handler_queues_parent_log_for_subagent_writes(tmp_path: Path) -> None:
     pending: dict[Path, float] = {}
     handler = _SessionHandler(pending)
     sub = tmp_path / "s1" / "subagents" / "agent-a.jsonl"
+    (tmp_path / "s1.jsonl").write_text("{}\n")
     handler.on_modified(_fake_event(str(sub)))
     assert list(pending) == [(tmp_path / "s1.jsonl").resolve()]
 
@@ -461,4 +440,215 @@ def test_flush_copies_subagent_logs_with_their_parent(tmp_path: Path) -> None:
     with patch("monitor.watcher.run_eval", side_effect=fake_run_eval):
         _flush_ready(pending, **_flush_kwargs())
 
-    assert seen == [["s1.jsonl", "s1/subagents/agent-a.jsonl"]]
+    assert seen == [["0/s1.jsonl", "0/s1/subagents/agent-a.jsonl"]]
+
+
+def test_flush_survives_broken_subagent_links(tmp_path: Path) -> None:
+    s = tmp_path / "s.jsonl"
+    s.write_text('{"type":"user"}\n')
+    u = tmp_path / "u.jsonl"
+    u.write_text('{"type":"user"}\n')
+    (tmp_path / "s" / "subagents").mkdir(parents=True)
+    (tmp_path / "s" / "subagents" / "y.jsonl").symlink_to(tmp_path / "missing")
+    (tmp_path / "s" / "subagents" / "x.jsonl").mkdir()
+    pending: dict[Path, float] = {s: time.monotonic() - 20.0, u: time.monotonic() - 20.0}
+    seen: list[list[str]] = []
+
+    def fake_run_eval(**kwargs):
+        root = Path(kwargs["log_dir"])
+        seen.append(sorted(str(p.relative_to(root)) for p in root.rglob("*.jsonl") if p.is_file()))
+        return 1
+
+    with patch("monitor.watcher.run_eval", side_effect=fake_run_eval):
+        _flush_ready(pending, **_flush_kwargs())
+
+    assert seen == [["0/s.jsonl", "1/u.jsonl"]]
+
+
+def test_flush_does_not_copy_links_from_outside_the_watched_folder(tmp_path: Path) -> None:
+    watched = tmp_path / "watched"
+    outside = tmp_path / "outside.jsonl"
+    outside.write_text('{"type":"user"}\n')
+    s = watched / "s.jsonl"
+    (watched / "s" / "subagents").mkdir(parents=True)
+    s.write_text('{"type":"user"}\n')
+    (watched / "s" / "subagents" / "a.jsonl").symlink_to(outside)
+    (watched / "linked.jsonl").symlink_to(outside)
+    pending = {s: time.monotonic() - 20.0, (watched / "linked.jsonl"): time.monotonic() - 20.0}
+    seen: list[list[str]] = []
+
+    def fake_run_eval(**kwargs):
+        root = Path(kwargs["log_dir"])
+        seen.append(sorted(str(p.relative_to(root)) for p in root.rglob("*.jsonl")))
+        return 1
+
+    with patch("monitor.watcher.run_eval", side_effect=fake_run_eval):
+        _flush_ready(pending, **_flush_kwargs(), root=watched.resolve())
+
+    assert seen == [["0/s.jsonl"]]
+
+
+def test_handler_queues_an_orphaned_subagent_log_itself(tmp_path: Path) -> None:
+    pending: dict[Path, float] = {}
+    handler = _SessionHandler(pending)
+    sub = tmp_path / "O" / "subagents" / "a.jsonl"
+    handler.on_modified(_fake_event(str(sub)))
+    assert list(pending) == [sub.resolve()]
+
+
+def test_flush_keeps_two_projects_with_one_file_name_apart(tmp_path: Path) -> None:
+    a = tmp_path / "proj-a" / "s1.jsonl"
+    b = tmp_path / "proj-b" / "s1.jsonl"
+    for p, text in ((a, "a"), (b, "b")):
+        p.parent.mkdir()
+        p.write_text(f'{{"type":"user","x":"{text}"}}\n')
+    pending = {a: time.monotonic() - 20.0, b: time.monotonic() - 20.0}
+    seen: list[list[str]] = []
+
+    def fake_run_eval(**kwargs):
+        root = Path(kwargs["log_dir"])
+        seen.append(sorted(p.read_text().strip() for p in root.rglob("*.jsonl")))
+        assert kwargs["recursive"] is True
+        return 1
+
+    with patch("monitor.watcher.run_eval", side_effect=fake_run_eval):
+        _flush_ready(pending, **_flush_kwargs())
+
+    assert seen == [['{"type":"user","x":"a"}', '{"type":"user","x":"b"}']]
+
+
+def test_a_failed_batch_is_scored_one_log_at_a_time(tmp_path: Path) -> None:
+    a = tmp_path / "a.jsonl"
+    b = tmp_path / "b.jsonl"
+    for p in (a, b):
+        p.write_text('{"type":"user"}\n')
+    pending = {a: time.monotonic() - 20.0, b: time.monotonic() - 20.0}
+    calls: list[list[str]] = []
+
+    def fake_run_eval(**kwargs):
+        root = Path(kwargs["log_dir"])
+        logs = sorted(p.name for p in root.rglob("*.jsonl"))
+        calls.append(logs)
+        if "a.jsonl" in logs:
+            raise RuntimeError("bad log")
+        return 1
+
+    with patch("monitor.watcher.run_eval", side_effect=fake_run_eval):
+        _flush_ready(pending, **_flush_kwargs())
+
+    assert calls == [["a.jsonl", "b.jsonl"], ["a.jsonl"], ["b.jsonl"]]
+
+
+def test_a_subagent_queued_before_its_session_log_is_scored_with_it(tmp_path: Path) -> None:
+    sub = tmp_path / "X" / "subagents" / "a.jsonl"
+    sub.parent.mkdir(parents=True)
+    sub.write_text('{"type":"user"}\n')
+    pending: dict[Path, float] = {}
+    _SessionHandler(pending).on_modified(_fake_event(str(sub)))
+    assert list(pending) == [sub.resolve()]
+    parent = tmp_path / "X.jsonl"
+    parent.write_text('{"type":"user"}\n')
+    pending[sub.resolve()] = time.monotonic() - 20.0
+    seen: list[list[str]] = []
+
+    def fake_run_eval(**kwargs):
+        root = Path(kwargs["log_dir"])
+        seen.append(sorted(str(p.relative_to(root)) for p in root.rglob("*.jsonl")))
+        return 1
+
+    with patch("monitor.watcher.run_eval", side_effect=fake_run_eval):
+        _flush_ready(pending, **_flush_kwargs())
+
+    assert seen == [["0/X.jsonl", "0/X/subagents/a.jsonl"]]
+
+
+def test_an_orphaned_subagent_log_keeps_its_layout_in_the_watcher(tmp_path: Path) -> None:
+    sub = tmp_path / "X" / "subagents" / "agent-a.jsonl"
+    sub.parent.mkdir(parents=True)
+    sub.write_text('{"type":"user"}\n')
+    pending = {sub: time.monotonic() - 20.0}
+    seen: list[list[str]] = []
+
+    def fake_run_eval(**kwargs):
+        root = Path(kwargs["log_dir"])
+        seen.append(sorted(str(p.relative_to(root)) for p in root.rglob("*.jsonl")))
+        return 1
+
+    with patch("monitor.watcher.run_eval", side_effect=fake_run_eval):
+        _flush_ready(pending, **_flush_kwargs())
+
+    assert seen == [["0/X/subagents/agent-a.jsonl"]]
+
+
+def test_a_subagent_whose_session_log_links_outside_is_queued_itself(tmp_path: Path) -> None:
+    watched = tmp_path / "watched"
+    outside = tmp_path / "outside.jsonl"
+    outside.write_text('{"type":"user"}\n')
+    sub = watched / "P" / "subagents" / "agent-a.jsonl"
+    sub.parent.mkdir(parents=True)
+    sub.write_text('{"type":"user"}\n')
+    (watched / "P.jsonl").symlink_to(outside)
+    pending: dict[Path, float] = {}
+    _SessionHandler(pending, watched.resolve()).on_modified(_fake_event(str(sub)))
+    assert list(pending) == [sub.resolve()]
+
+
+def test_an_unreadable_subagent_log_does_not_cost_its_session(tmp_path: Path) -> None:
+    s = tmp_path / "s.jsonl"
+    s.write_text('{"type":"user"}\n')
+    sub = tmp_path / "s" / "subagents" / "x.jsonl"
+    sub.parent.mkdir(parents=True)
+    sub.write_text('{"type":"user"}\n')
+    pending = {s: time.monotonic() - 20.0}
+    seen: list[list[str]] = []
+    real_copy = shutil.copy2
+
+    def flaky_copy(src, dst, *a, **k):
+        if Path(src).name == "x.jsonl":
+            raise PermissionError("denied")
+        return real_copy(src, dst, *a, **k)
+
+    def fake_run_eval(**kwargs):
+        root = Path(kwargs["log_dir"])
+        seen.append(sorted(str(p.relative_to(root)) for p in root.rglob("*.jsonl")))
+        return 1
+
+    with (
+        patch("monitor.watcher.shutil.copy2", side_effect=flaky_copy),
+        patch("monitor.watcher.run_eval", side_effect=fake_run_eval),
+    ):
+        _flush_ready(pending, **_flush_kwargs())
+
+    assert seen == [["0/s.jsonl"]]
+
+
+def test_a_half_copied_log_is_not_scored(tmp_path: Path) -> None:
+    a = tmp_path / "a.jsonl"
+    a.write_text('{"type":"user"}\n' * 50)
+    b = tmp_path / "b.jsonl"
+    b.write_text('{"type":"user"}\n')
+    sub = tmp_path / "b" / "subagents" / "x.jsonl"
+    sub.parent.mkdir(parents=True)
+    sub.write_text('{"type":"user"}\n' * 50)
+    pending = {a: time.monotonic() - 20.0, b: time.monotonic() - 20.0}
+    seen: list[list[str]] = []
+
+    def partial_copy(src, dst, *a_, **k):
+        data = Path(src).read_bytes()
+        if Path(src).name in ("a.jsonl", "x.jsonl"):
+            Path(dst).write_bytes(data[: len(data) // 3])
+            raise OSError(28, "No space left on device")
+        Path(dst).write_bytes(data)
+
+    def fake_run_eval(**kwargs):
+        root = Path(kwargs["log_dir"])
+        seen.append(sorted(str(p.relative_to(root)) for p in root.rglob("*.jsonl")))
+        return 1
+
+    with (
+        patch("monitor.watcher.shutil.copy2", side_effect=partial_copy),
+        patch("monitor.watcher.run_eval", side_effect=fake_run_eval),
+    ):
+        _flush_ready(pending, **_flush_kwargs())
+
+    assert seen == [["1/b.jsonl"]]

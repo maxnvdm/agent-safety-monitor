@@ -74,7 +74,12 @@ def entries_from_match_metadata(scorer_name: str, match_metadata: dict) -> list[
     val = match_metadata.get(key)
     if val is None:
         return []
-    return list(val) if isinstance(val, list) else [str(val)]
+    values = list(val) if isinstance(val, list) else [str(val)]
+    # Never allowlist what ingest puts in place of a path or URL that isn't
+    # text: that would let every such call pass from then on.
+    from monitor.ingest import NON_TEXT_PATH, NON_TEXT_URL
+
+    return [v for v in values if v not in (NON_TEXT_PATH, NON_TEXT_URL)]
 
 
 def for_scorer(scorer_name: str, path: str | Path = DEFAULT_ALLOWLIST) -> list[str]:
