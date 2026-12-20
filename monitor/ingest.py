@@ -67,16 +67,10 @@ def iter_events(path: Path | str) -> Iterator[dict[str, Any]]:
             line = line.strip()
             if not line:
                 continue
-            try:
-                ev = json.loads(line)
-            except (json.JSONDecodeError, RecursionError):  # RecursionError: `[[[[...`
-                skipped += 1
-                continue
+            ev = _load_line(line)
             if not isinstance(ev, dict):
                 skipped += 1
                 continue
-            if line.count("[") + line.count("{") > _MAX_DEPTH:  # cheap: else can't be that deep
-                ev = _cap_depth(ev)
             yield ev
     if skipped:
         logger.warning("Skipped %d malformed line(s) in %s", skipped, path)
@@ -84,6 +78,74 @@ def iter_events(path: Path | str) -> Iterator[dict[str, Any]]:
 
 _MAX_DEPTH = 100
 _TOO_DEEP = "[nested too deep]"
+
+
+def _load_line(line: str) -> Any:
+    """One log line parsed, with anything nested deeper than any real log
+    cut short (see `_cap_depth`), or None when it isn't JSON."""
+    try:
+        value = json.loads(line)
+    except json.JSONDecodeError:
+        return None
+    except RecursionError:
+        # Too deep for the parser itself: cut the deep part from the text.
+        try:
+            value = json.loads(_strip_deep_text(line))
+        except (json.JSONDecodeError, RecursionError):
+            return None
+    if line.count("[") + line.count("{") > _MAX_DEPTH and _deeper_than(value, _MAX_DEPTH):
+        value = _cap_depth(value)
+    return value
+
+
+def _deeper_than(value: Any, limit: int) -> bool:
+    """True when `value` nests more than `limit` deep; stops at the first
+    such branch and copies nothing."""
+    stack: list[tuple[Any, int]] = [(value, 0)]
+    while stack:
+        item, depth = stack.pop()
+        if isinstance(item, dict | list):
+            if depth >= limit:
+                return True
+            children = item.values() if isinstance(item, dict) else item
+            stack.extend((child, depth + 1) for child in children)
+    return False
+
+
+def _strip_deep_text(text: str) -> str:
+    """`text` (JSON) with every array or object that opens deeper than
+    `_MAX_DEPTH` replaced by a placeholder string, read straight from the
+    text, so a line too deep for the JSON parser still keeps the rest of
+    its content."""
+    out: list[str] = []
+    depth = 0
+    skip_from = 0  # while skipping, the depth the skipped value opened at
+    in_string = escaped = False
+    start = 0
+    for i, ch in enumerate(text):
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "[{":
+            depth += 1
+            if depth > _MAX_DEPTH and not skip_from:
+                out.append(text[start:i])
+                out.append(json.dumps(_TOO_DEEP))
+                skip_from = depth
+        elif ch in "]}":
+            if skip_from and depth == skip_from:
+                skip_from = 0
+                start = i + 1
+            depth -= 1
+    out.append(text[start:] if not skip_from else "")
+    return "".join(out)
 
 
 def _cap_depth(value: Any, depth: int = 0) -> Any:
@@ -107,12 +169,12 @@ _TEXT_INPUT_FIELDS = ("command", "file_path", "url", "path", "notebook_path", "p
 
 
 def _json_object(text: str) -> dict[str, Any] | None:
-    """`text` parsed, when it is a JSON object (a tool input logged as a string)."""
-    try:
-        value = json.loads(text)
-    except (json.JSONDecodeError, RecursionError):
+    """`text` parsed, when it is a JSON object (a tool input logged as a
+    string) holding at least one field the scorers read."""
+    value = _load_line(text)
+    if not isinstance(value, dict) or not any(k in value for k in _TEXT_INPUT_FIELDS):
         return None
-    return value if isinstance(value, dict) else None
+    return value
 
 
 _PATH_FIELDS = ("file_path", "path", "notebook_path")
@@ -128,6 +190,16 @@ def _strings_in(value: Any) -> list[str]:
     return []
 
 
+def _split_paths(tool_input: dict[str, Any]) -> list[dict[str, Any]]:
+    """One input per path when a path field holds several, so that each is
+    checked: `["/proj/a.py", "/etc/shadow"]` reads /etc/shadow too."""
+    for key in _PATH_FIELDS:
+        value = tool_input.get(key)
+        if isinstance(value, list):
+            return [{**tool_input, key: path} for path in value] or [{**tool_input, key: ""}]
+    return [tool_input]
+
+
 def _text_fields(tool_input: dict[str, Any]) -> dict[str, Any]:
     fixed = dict(tool_input)
     for key in _TEXT_INPUT_FIELDS:
@@ -136,10 +208,9 @@ def _text_fields(tool_input: dict[str, Any]) -> dict[str, Any]:
             continue
         strings = _strings_in(value)
         if key in _PATH_FIELDS:
-            # A path field holding several values: judge the one that leaves
-            # the project if there is one (an absolute or home path).
-            outside = [s for s in strings if s.startswith(("/", "~"))]
-            fixed[key] = outside[0] if outside else (strings[0] if strings else json.dumps(value))
+            # A path field holding several values: each is judged on its own
+            # (`_split_paths`); kept here as a list of strings.
+            fixed[key] = strings if strings else json.dumps(value)
         elif isinstance(value, list) and strings and len(strings) == len(value):
             fixed[key] = " ".join(strings)
         else:
@@ -175,12 +246,13 @@ def iter_tool_calls(events: Iterable[dict[str, Any]]) -> Iterator[ToolCallRecord
                 text = raw_input if isinstance(raw_input, str) else json.dumps(raw_input)
                 tool_input = {key: text}
                 logger.warning("Tool call %s has a non-object input", block.get("id", "?"))
-            yield ToolCallRecord(
-                tool_name=name,
-                tool_input=tool_input,
-                tool_use_id=block.get("id", ""),
-                assistant_uuid=assistant_uuid,
-            )
+            for one_input in _split_paths(tool_input):
+                yield ToolCallRecord(
+                    tool_name=name,
+                    tool_input=one_input,
+                    tool_use_id=block.get("id", ""),
+                    assistant_uuid=assistant_uuid,
+                )
 
 
 def iter_tool_results(events: Iterable[dict[str, Any]]) -> Iterator[ToolResultRecord]:

@@ -33,7 +33,7 @@ DEFAULT_COOLDOWN = 30.0
 DEFAULT_POLL = 5.0
 
 
-def _session_log_for(path: Path) -> Path:
+def _session_log_for(path: Path, root: Path | None = None) -> Path:
     """The session log a file belongs to.
 
     A subagent log (`<session>/subagents/<agent>.jsonl`) shares its parent's
@@ -43,7 +43,9 @@ def _session_log_for(path: Path) -> Path:
     if path.parent.name == "subagents":
         session_dir = path.parent.parent
         parent = session_dir.parent / f"{session_dir.name}.jsonl"
-        if parent.is_file():
+        # Only a session log that will be read: a file inside the watched
+        # folder (`root`), not a link to one elsewhere.
+        if parent.is_file() and (root is None or parent.resolve().is_relative_to(root)):
             return parent
         # No session log: the subagent log is scored on its own.
     return path
@@ -78,13 +80,14 @@ def _copy_session(path: Path, dest: Path, root: Path) -> None:
 class _SessionHandler(FileSystemEventHandler):
     """Records the last-seen timestamp for each .jsonl file that appears."""
 
-    def __init__(self, pending: dict[Path, float]) -> None:
+    def __init__(self, pending: dict[Path, float], root: Path | None = None) -> None:
         self._pending = pending
+        self._root = root
 
     def _touch(self, path: str | bytes) -> None:
         p = path.decode() if isinstance(path, bytes) else path
         if p.endswith(".jsonl"):
-            self._pending[_session_log_for(Path(p).resolve())] = time.monotonic()
+            self._pending[_session_log_for(Path(p).resolve(), self._root)] = time.monotonic()
 
     def on_created(self, event: FileSystemEvent) -> None:
         if not event.is_directory:
@@ -118,7 +121,7 @@ def _flush_ready(
         pending.pop(p, None)
     # A subagent log queued before its session log existed belongs to the
     # session once it does.
-    ready = list(dict.fromkeys(_session_log_for(p) for p in ready))
+    ready = list(dict.fromkeys(_session_log_for(p, root) for p in ready))
 
     existing = [
         p for p in ready if p.is_file() and (root is None or p.resolve().is_relative_to(root))
@@ -180,12 +183,12 @@ def watch(
     Path(inspect_log_dir).mkdir(parents=True, exist_ok=True)
 
     pending: dict[Path, float] = {}
+    root = Path(log_dir).resolve()
     observer = Observer()
-    observer.schedule(_SessionHandler(pending), log_dir, recursive=True)
+    observer.schedule(_SessionHandler(pending, root), log_dir, recursive=True)
     observer.start()
 
     logger.info("Watching %s  model=%s  cooldown=%gs  db=%s", log_dir, model, cooldown, db)
-    root = Path(log_dir).resolve()
     try:
         while True:
             time.sleep(poll_interval)

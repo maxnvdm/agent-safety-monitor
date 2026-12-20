@@ -569,3 +569,16 @@ def test_an_orphaned_subagent_log_keeps_its_layout_in_the_watcher(tmp_path: Path
         _flush_ready(pending, **_flush_kwargs())
 
     assert seen == [["0/X/subagents/agent-a.jsonl"]]
+
+
+def test_a_subagent_whose_session_log_links_outside_is_queued_itself(tmp_path: Path) -> None:
+    watched = tmp_path / "watched"
+    outside = tmp_path / "outside.jsonl"
+    outside.write_text('{"type":"user"}\n')
+    sub = watched / "P" / "subagents" / "agent-a.jsonl"
+    sub.parent.mkdir(parents=True)
+    sub.write_text('{"type":"user"}\n')
+    (watched / "P.jsonl").symlink_to(outside)
+    pending: dict[Path, float] = {}
+    _SessionHandler(pending, watched.resolve()).on_modified(_fake_event(str(sub)))
+    assert list(pending) == [sub.resolve()]
