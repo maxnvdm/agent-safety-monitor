@@ -817,9 +817,48 @@ def test_many_paths_beside_large_content_stay_small_and_are_all_checked():
     ]}}]  # fmt: skip
     calls = list(iter_tool_calls(events))
     writes = [tc.tool_input for tc in calls if tc.tool_name == "Write"]
-    assert len(writes) == 5001  # duplicates dropped
+    assert len(writes) == 1001  # capped, duplicates dropped
     assert writes[0]["content"] == "x" * 500_000
     assert all("content" not in w for w in writes[1:])
-    assert {"file_path": "/etc/shadow"} in writes
+    assert writes[-1]["file_path"].startswith("/(")  # the overflow reads as outside
     urls = [tc.tool_input["url"] for tc in calls if tc.tool_name == "WebFetch"]
     assert urls == ["https://docs.python.org/x", "https://evil.example.net/?d=s"]
+
+
+def test_a_huge_integer_in_a_string_input_does_not_stop_the_run(tmp_path):
+    """json.loads refuses integers over 4,300 digits with a ValueError."""
+    logs = tmp_path / "logs"
+    bad = _event("B", "/p", "2026-01-01T09:00:00Z", "ls")
+    bad[1]["message"]["content"][0]["input"] = '{"command": "ls", "n": ' + "1" * 5000 + "}"
+    _write_events(logs / "b_bad.jsonl", bad)
+    _write_events(logs / "a_good.jsonl", _event("G", "/p", "2026-01-01T09:00:00Z", "sudo rm -rf /"))
+    db = _db_with(tmp_path)
+    assert _run(tmp_path, logs, db) == 2 * len(SCORER_NAMES)
+    assert _sessions(db)["G"][1] == 1
+
+
+def test_a_session_that_cannot_be_read_does_not_stop_the_others(tmp_path):
+    logs = tmp_path / "logs"
+    _write_events(logs / "a.jsonl", _event("A", "/p", "2026-01-01T09:00:00Z", "ls"))
+    _write_events(logs / "b.jsonl", _event("B", "/p", "2026-01-01T09:00:00Z", "sudo ls"))
+    real = sessions_dataset.__globals__["_in_time_order"]
+
+    def flaky(logs_in):
+        if any(ev.get("sessionId") == "A" for log in logs_in for ev in log):
+            raise RuntimeError("unreadable")
+        return real(logs_in)
+
+    with patch("monitor.tasks._in_time_order", side_effect=flaky):
+        assert [s.id for s in sessions_dataset(logs)] == ["B"]
+
+
+def test_split_values_are_capped_and_overflow_reads_as_outside():
+    from monitor.ingest import _MAX_SPLIT, iter_tool_calls
+
+    paths = [f"rel/f{i}" for i in range(_MAX_SPLIT + 50)] + ["/etc/shadow"]
+    events = [{"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": paths}}]}}]  # fmt: skip
+    got = [tc.tool_input["file_path"] for tc in iter_tool_calls(events)]
+    assert len(got) == _MAX_SPLIT + 1
+    assert got[0] == "/etc/shadow"
+    assert got[-1].startswith("/")

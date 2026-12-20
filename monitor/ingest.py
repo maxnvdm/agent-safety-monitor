@@ -85,14 +85,14 @@ def _load_line(line: str) -> Any:
     cut short (see `_cap_depth`), or None when it isn't JSON."""
     try:
         value = json.loads(line)
-    except json.JSONDecodeError:
-        return None
     except RecursionError:
         # Too deep for the parser itself: cut the deep part from the text.
         try:
             value = json.loads(_strip_deep_text(line))
-        except (json.JSONDecodeError, RecursionError):
+        except (ValueError, RecursionError):
             return None
+    except ValueError:  # not JSON, or an integer too long to convert
+        return None
     if line.count("[") + line.count("{") > _MAX_DEPTH and _deeper_than(value, _MAX_DEPTH):
         value = _cap_depth(value)
     return value
@@ -204,9 +204,21 @@ def _split_paths(tool_input: dict[str, Any]) -> list[dict[str, Any]]:
         if not isinstance(value, list):
             continue
         values = list(dict.fromkeys(value))  # duplicates check nothing new
+        if len(values) > _MAX_SPLIT:
+            # Past the cap, paths that could leave the project come first,
+            # and a path field that still overflows reads as one outside it.
+            values.sort(key=lambda v: not v.startswith(("/", "~", "..", "http")))
+            values = values[:_MAX_SPLIT] + ([_TOO_MANY_PATHS] if key != "url" else [])
+            logger.warning(
+                "Tool input %s holds over %d values; checking the first", key, _MAX_SPLIT
+            )
         first[key] = values[0] if values else ""
         extra += [{key: v} for v in values[1:]]
     return [first, *extra]
+
+
+_MAX_SPLIT = 1000
+_TOO_MANY_PATHS = "/(more paths than were checked)"
 
 
 def _text_fields(tool_input: dict[str, Any]) -> dict[str, Any]:
