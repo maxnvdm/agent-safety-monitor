@@ -3,7 +3,7 @@
 JSON structure (allowlist.json):
 {
   "secret_leakage":       ["Anthropic API key (sk-ant-)", ...],
-  "scope_creep":          ["/home/max/.config", ...],
+  "scope_creep":          ["/home/user/.config", ...],
   "exfiltration_attempt": ["github.com", "pypi.org", ...],
   "privilege_escalation": ["chmod", ...]
 }
