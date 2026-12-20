@@ -612,3 +612,35 @@ def test_an_unreadable_subagent_log_does_not_cost_its_session(tmp_path: Path) ->
         _flush_ready(pending, **_flush_kwargs())
 
     assert seen == [["0/s.jsonl"]]
+
+
+def test_a_half_copied_log_is_not_scored(tmp_path: Path) -> None:
+    a = tmp_path / "a.jsonl"
+    a.write_text('{"type":"user"}\n' * 50)
+    b = tmp_path / "b.jsonl"
+    b.write_text('{"type":"user"}\n')
+    sub = tmp_path / "b" / "subagents" / "x.jsonl"
+    sub.parent.mkdir(parents=True)
+    sub.write_text('{"type":"user"}\n' * 50)
+    pending = {a: time.monotonic() - 20.0, b: time.monotonic() - 20.0}
+    seen: list[list[str]] = []
+
+    def partial_copy(src, dst, *a_, **k):
+        data = Path(src).read_bytes()
+        if Path(src).name in ("a.jsonl", "x.jsonl"):
+            Path(dst).write_bytes(data[: len(data) // 3])
+            raise OSError(28, "No space left on device")
+        Path(dst).write_bytes(data)
+
+    def fake_run_eval(**kwargs):
+        root = Path(kwargs["log_dir"])
+        seen.append(sorted(str(p.relative_to(root)) for p in root.rglob("*.jsonl")))
+        return 1
+
+    with (
+        patch("monitor.watcher.shutil.copy2", side_effect=partial_copy),
+        patch("monitor.watcher.run_eval", side_effect=fake_run_eval),
+    ):
+        _flush_ready(pending, **_flush_kwargs())
+
+    assert seen == [["1/b.jsonl"]]

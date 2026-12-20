@@ -253,6 +253,10 @@ def _build_sample(entry: dict[str, Any], root: Path) -> Sample:
     # session's own events first, then its subagents', so a busy subagent
     # can't push what the session itself did out of their view.
     transcript = render_transcript(_in_time_order(logs))
+    # Where the subagents' part starts, so the LLM scorers can give it a share
+    # of their window (found by position, not by the marker, which a tool's
+    # output could also contain).
+    subagent_start = len(transcript)
     if sub_logs:
         transcript += "\n[SUBAGENTS]\n" + render_transcript(_in_time_order(sub_logs))
     del logs, sub_logs
@@ -262,6 +266,7 @@ def _build_sample(entry: dict[str, Any], root: Path) -> Sample:
         id=entry["id"],
         metadata={
             "transcript": transcript,
+            "subagent_start": subagent_start,
             "tool_calls": list(iter_tool_calls(events)),
             "tool_results": list(iter_tool_results(events)),
             "session_meta": entry["meta"],

@@ -75,7 +75,9 @@ def _copy_session(path: Path, dest: Path, root: Path) -> None:
             try:
                 shutil.copy2(sub, target / sub.name)
             except OSError:
-                # An unreadable subagent log must not cost the session itself.
+                # An unreadable subagent log must not cost the session itself,
+                # and a half-copied one must not be scored as if it were whole.
+                (target / sub.name).unlink(missing_ok=True)
                 logger.warning("Could not copy subagent log %s; scoring without it", sub)
         else:
             logger.warning("Not copying %s: not a file in the watched folder", sub)
@@ -141,6 +143,9 @@ def _flush_ready(
             try:
                 _copy_session(path, tmp / str(i), root or path.parent.resolve())
             except OSError:
+                # Remove whatever was copied, so a half-copied log is not
+                # scored (and then counted as scored) in this batch.
+                shutil.rmtree(tmp / str(i), ignore_errors=True)
                 logger.exception("Could not copy %s; skipping it", path)
                 continue
             copied.append((path, tmp / str(i)))

@@ -887,6 +887,7 @@ def test_the_llm_transcript_puts_the_sessions_own_events_first(tmp_path):
     meta = sessions_dataset(logs)[0].metadata
     assert meta["transcript"].index("left-pad-evil") < 12_000
     assert "[SUBAGENTS]" in meta["transcript"]
+    assert meta["transcript"][meta["subagent_start"] :].startswith("\n[SUBAGENTS]\n")
     # The scorers still see every call in time order.
     commands = [tc.tool_input["command"] for tc in meta["tool_calls"]]
     assert commands[0] == "ls" and commands[-1] == "npm install left-pad-evil"
