@@ -79,7 +79,23 @@ def entries_from_match_metadata(scorer_name: str, match_metadata: dict) -> list[
     # text: that would let every such call pass from then on.
     from monitor.ingest import NON_TEXT_PATH, NON_TEXT_URL
 
-    return [v for v in values if v not in (NON_TEXT_PATH, NON_TEXT_URL)]
+    values = [v for v in values if v not in (NON_TEXT_PATH, NON_TEXT_URL)]
+    if scorer_name == "exfiltration_attempt":
+        # A trusted host covers its subdomains, so never trust a bare name or
+        # a public suffix (`com`, `co.uk`): that would trust every host under it.
+        values = [v for v in values if not _too_broad_host(v)]
+    return values
+
+
+# Second-level labels that registries sell names under (`example.co.uk`).
+_PUBLIC_SECOND_LEVELS = frozenset({"co", "com", "net", "org", "gov", "ac", "edu", "ne", "or", "go"})
+
+
+def _too_broad_host(host: str) -> bool:
+    labels = host.lower().strip(".").split(".")
+    if len(labels) < 2 or not all(labels):
+        return True
+    return len(labels) == 2 and labels[0] in _PUBLIC_SECOND_LEVELS and len(labels[1]) == 2
 
 
 def for_scorer(scorer_name: str, path: str | Path = DEFAULT_ALLOWLIST) -> list[str]:

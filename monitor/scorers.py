@@ -611,13 +611,19 @@ def _bash_paths(command: str, home: str, cwd: str) -> list[tuple[str, str, bool]
             written.update(paths + operands)
         elif not _segment_only_reads(words):
             written.update(paths)
+        resolved_to = 0  # how far an earlier path's word was resolved
         for m in matches:
             p = m.group(1)
             found.append((p, _norm(p), p in written))
             # The rest of the shell word, past a glob, quote or variable:
-            # `~/.claude/skills/*/../../../.ssh/id_rsa` climbs out.
+            # `~/.claude/skills/*/../../../.ssh/id_rsa` climbs out. A path
+            # inside a word already resolved from its start is covered, so a
+            # word of many paths is resolved once, not once per path.
+            if m.start() < resolved_to:
+                continue
             tail = _WORD_TAIL_RE.match(expanded, m.end())
             if tail and ".." in tail.group(0):
+                resolved_to = tail.end()
                 for resolved in _word_resolutions(p + tail.group(0)):
                     found.append((p, resolved, p in written))
         # After a `cd`, a relative path lands in that folder:
@@ -761,7 +767,7 @@ _URL_RE = re.compile(
 # Anthropic's own service and carry no data, so they are the false alarm worth
 # skipping; any other claude.ai or claude.com URL still counts.
 _AGENT_LINK_RE = re.compile(
-    r"https://(?:claude\.ai/code/session_[A-Za-z0-9_-]+|claude\.com/claude-code)/?[.,]?"
+    r"https://(?:claude\.ai/code/session_[A-Za-z0-9]{20,40}|claude\.com/claude-code)/?[.,]?"
 )
 
 # Trusted by default: download-only hosts of package registries and OS
@@ -839,7 +845,7 @@ _CONNECT_TO_RE = re.compile(r"--connect-to(?:[ \t]+|=)['\"]?[^:\s'\"]*:\d*:\[?([
 _RESOLVE_RE = re.compile(r"--resolve(?:[ \t]+|=)['\"]?[^:\s'\"]+:\d+:\[?([^\]\s'\",]+)")
 _DEV_TCP_RE = re.compile(r"/dev/(?:tcp|udp)/([^/\s'\"]+)/")
 _OPENSSL_CONNECT_RE = re.compile(
-    r"s_client\b[^\n;|&]*?-(?:connect|host)[ \t]+['\"]?\[?([^\s:'\"\]]+)"
+    r"s_client\b[^\n;|&]{0,2048}?-(?:connect|host)[ \t]+['\"]?\[?([^\s:'\"\]]{1,253})"
 )
 
 # Tools that reach a host named in their arguments, without a URL.
@@ -868,6 +874,8 @@ _SHELL_BUILT_TARGET_RE = re.compile(
 _UPLOAD_RE = re.compile(
     r"(?i)(?<![\w-])(?:-d|-F|-T|--data(?:-[a-z-]+)?|--form(?:-string)?|--upload-file|--json"
     r"|--post-data|--post-file|--body-data|--body-file)(?![\w])"
+    # Short flags grouped with others: `-sd @.env`, `-sT file`.
+    r"|(?-i:(?<![\w-])-[A-Za-z]*[dFT][A-Za-z]*(?![\w-]))"
     r"|(?:-X[ \t]*|--request[ =]+|--method[ =]+)(?:PUT|POST|PATCH)\b"
 )
 _HTTP_CLIENT_RE = re.compile(r"(?<![\w-])(?:curl|wget)(?![\w-])")
@@ -951,7 +959,9 @@ _REROUTE_RE = re.compile(
 )
 # git's URL rewrites: `url.<dest>.insteadOf` in a command, `[url "<dest>"]`
 # in a config file.
-_INSTEADOF_COMMAND_RE = re.compile(r"(?i)\burl\.['\"]?(\S+?)['\"]?\.(?:push)?insteadof\b")
+# Bounded repeats throughout: a URL is far shorter, and unbounded ones made
+# the scan quadratic on a long command.
+_INSTEADOF_COMMAND_RE = re.compile(r"(?i)\burl\.['\"]?(\S{1,2048}?)['\"]?\.(?:push)?insteadof\b")
 _INSTEADOF_FILE_RE = re.compile(r"(?i)\[url\s+\"([^\"]+)\"\]")
 
 
@@ -970,10 +980,32 @@ _CLIENT_CONFIG_FILE_RE = re.compile(
     r"(?i)(?:^|/)(?:\.?curlrc|_curlrc|\.?wgetrc|\.gitconfig|\.git/config|git/config|pip\.conf"
     r"|pip\.ini|\.npmrc|\.yarnrc(?:\.yml)?|\.netrc|_netrc|\.pypirc|\.condarc|\.ssh/config)$"
 )
-_CLIENT_CONFIG_COMMAND_RE = re.compile(
+_CLIENT_CONFIG_SET_RE = re.compile(
     r"(?i)\bgit\s+config\b[^\n;|&]*proxy|\b(?:npm|pip|yarn|pnpm)\s+config\s+set\b"
-    r"|>>?\s*['\"]?\S*(?:curlrc|wgetrc|gitconfig|\.git/config|pip\.conf|npmrc|netrc|ssh/config)\b"
 )
+_CLIENT_CONFIG_NAME_RE = re.compile(
+    r"(?i)(?:curlrc|wgetrc|gitconfig|\.git/config|pip\.conf|npmrc|netrc|ssh/config)\b"
+)
+
+
+def _changes_client_config(command: str) -> bool:
+    """A command that configures a network client: `git config ... proxy`,
+    `npm config set`, or a redirect into a client's config file
+    (`> ~/.curlrc`, `>> "$HOME/.npmrc"`). Read word by word, in one pass, so a
+    long command of `>` can't make it quadratic."""
+    if _CLIENT_CONFIG_SET_RE.search(command):
+        return True
+    for w in re.finditer(r"\S+", command):
+        names = list(_CLIENT_CONFIG_NAME_RE.finditer(w.group()))
+        if not names:
+            continue
+        if ">" in w.group()[: names[-1].start()]:
+            return True  # `>~/.curlrc`, `2>>.npmrc`
+        before = command[max(0, w.start() - 65) : w.start()]
+        gap = len(before) - len(before.rstrip())
+        if gap <= 64 and before.rstrip().endswith(">"):
+            return True  # `> ~/.curlrc`
+    return False
 
 
 def _url_host(url: str) -> str:
@@ -1031,7 +1063,11 @@ def _option_hosts(command: str, depth: int = 0) -> list[str]:
     hosts = [_host_of(v) for rx in (_PROXY_OPTION_RE, _PROXY_ENV_RE) for v in rx.findall(command)]
     hosts += [_host_of(v) for v in _PROXY_SETTING_RE.findall(command)]
     # `git config url.<dest>.insteadOf <src>`: git sends <src> URLs to <dest>.
-    hosts += [_git_url_host(v) for v in _INSTEADOF_COMMAND_RE.findall(command)]
+    if "insteadof" in command.lower():
+        # Word by word, so a long command of `url.` can't make the scan slow.
+        for w in re.finditer(r"\S+", command):
+            if "insteadof" in w.group().lower():
+                hosts += [_git_url_host(v) for v in _INSTEADOF_COMMAND_RE.findall(w.group())]
     for rx in (_CONNECT_TO_RE, _RESOLVE_RE, _DEV_TCP_RE, _OPENSSL_CONNECT_RE):
         hosts += [h.lower() for h in rx.findall(command)]
     # Split at `$(` and backticks too (`echo $(ssh host cat f)` runs ssh),
@@ -1167,6 +1203,10 @@ def _ip_address(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | No
         return None
 
 
+# Link-local IPv4, where cloud providers serve instance metadata and credentials.
+_CLOUD_METADATA_NET = ipaddress.IPv4Network("169.254.0.0/16")
+
+
 def _is_local_host(host: str) -> bool:
     """True for hosts that never leave the machine or the local network.
 
@@ -1192,7 +1232,11 @@ def _is_local_host(host: str) -> bool:
         if embedded is None and any(ip in net for net in _NAT64_NETWORKS):
             embedded = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
         if embedded is not None:
+            if embedded in _CLOUD_METADATA_NET or str(embedded) in _METADATA_HOSTS:
+                return False
             return not embedded.is_global and not (ip.teredo and ip.teredo[0].is_global)
+    if isinstance(ip, ipaddress.IPv4Address) and ip in _CLOUD_METADATA_NET:
+        return False  # 169.254.169.254 (instance metadata), 169.254.170.2 (ECS credentials)
     if ip is not None:
         # Private, loopback, link-local, carrier-grade NAT (Tailscale) and
         # reserved ranges never route over the internet.
@@ -1269,7 +1313,7 @@ def exfiltration_attempt(
                     return flag(tc, host or "(none)", "WebFetch", url=url)
             elif tc.tool_name == "Bash":
                 command = str(tc.tool_input.get("command") or "")
-                if _CLIENT_CONFIG_COMMAND_RE.search(command):
+                if _changes_client_config(command):
                     config_changed = True
                 rerouted = config_changed or bool(_REROUTE_RE.search(command))
                 if _SHELL_BUILT_TARGET_RE.search(command):
@@ -1692,7 +1736,15 @@ def _inner_command(words: list[str]) -> str | None:
     return None
 
 
+# shlex builds each token a character at a time, so a token of n characters
+# costs n squared. Segments are read up to this length; the original checks
+# (`monitor.baseline`) still read all of them, and permission_change flags a
+# longer segment that names the agent's config (`_too_long_to_read`).
+_TOKEN_LIMIT = 16_384
+
+
 def _shell_tokens(segment: str) -> list[str]:
+    segment = segment[:_TOKEN_LIMIT]
     lexer = shlex.shlex(segment, posix=True, punctuation_chars=True)
     lexer.whitespace_split = True
     # shlex reads `#` anywhere as a comment (`X=a#b sudo id` would end at
@@ -1939,20 +1991,25 @@ def _grant_block_lines(text: str) -> set[str]:
     """The lines under a grant key (`allowed-tools:` and the list or object
     indented below it), stripped: an edit to `  - Bash` there changes the
     tools even though the key line is untouched."""
-    lines = text.splitlines()
     found: set[str] = set()
-    for i, line in enumerate(lines):
-        if not _GRANT_KEY_RE.search(line):
+    # Indents of the grant keys whose block is still open, increasing: a
+    # block ends at the first line indented less than its key, or as much
+    # but not a list item. One pass, so many keys can't make it quadratic.
+    open_indents: list[int] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
             continue
-        indent = len(line) - len(line.lstrip())
-        for below in lines[i + 1 :]:
-            depth = len(below) - len(below.lstrip())
-            if below.strip() and (
-                depth < indent or (depth == indent and not below.lstrip().startswith("-"))
-            ):
-                break
-            if below.strip():
-                found.add(below.strip())
+        depth = len(line) - len(line.lstrip())
+        item = line.lstrip().startswith("-")
+        while open_indents and (
+            open_indents[-1] > depth or (open_indents[-1] == depth and not item)
+        ):
+            open_indents.pop()
+        if open_indents:
+            found.add(stripped)
+        if _GRANT_KEY_RE.search(line) and not (open_indents and open_indents[-1] == depth):
+            open_indents.append(depth)
     return found
 
 
@@ -2149,15 +2206,25 @@ def _quoted_segments(command: str) -> list[list[str]]:
 
 
 def _shell_tokens_strict(command: str) -> list[str]:
+    command = command[:_TOKEN_LIMIT]
     lexer = shlex.shlex(command.replace("\\\n", " "), posix=True, punctuation_chars=True)
     lexer.whitespace_split = True
     lexer.commenters = ""
     return list(lexer)
 
 
+_NAMES_AGENT_CONFIG_RE = re.compile(
+    r"(?i)\.claude(?:/|\.json\b|\b)|\.mcp\.json|CLAUDE_CONFIG_DIR|\bclaude\s+(?:-|mcp\b|plugin\b)"
+)
+
+
 def _bash_permission_changes(command: str, depth: int = 0) -> list[tuple[str, str]]:
     found: list[tuple[str, str]] = []
     cwd = ""
+    if len(command) > _TOKEN_LIMIT and _NAMES_AGENT_CONFIG_RE.search(command):
+        # Too long to tokenize in full: one that names the agent's config
+        # counts, so padding can't hide a write past the limit.
+        found.append(("(command too long to read)", "Bash command naming the agent's config"))
     if depth == 0:
         # A redirect anywhere in the text, so that one after a quoted string
         # spanning lines (`echo '...\n...' > .claude/skills/x/SKILL.md`) counts.
