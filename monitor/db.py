@@ -148,6 +148,27 @@ async def ingest_inspect_log(eval_log_path: str | Path, db_path: str = DEFAULT_D
     return rows_written
 
 
+async def count_partly_scored_sessions(
+    db_path: str = DEFAULT_DB, scorer_names: tuple[str, ...] = SCORER_NAMES
+) -> int:
+    """Count sessions with a result row for some scorers but not all of them.
+
+    This is what an upgrade that adds a scorer leaves behind: every session
+    scored before it has rows for the old scorers only.
+    """
+    placeholders = ",".join("?" for _ in scorer_names)
+    query = (
+        "SELECT COUNT(*) FROM ("  # nosec B608
+        "SELECT session_id FROM results "
+        f"WHERE scorer_name IN ({placeholders}) "
+        "GROUP BY session_id HAVING COUNT(DISTINCT scorer_name) < ?)"
+    )
+    async with aiosqlite.connect(db_path) as db:
+        async with db.execute(query, (*scorer_names, len(scorer_names))) as cur:
+            row = await cur.fetchone()
+    return int(row[0]) if row else 0
+
+
 async def get_scored_session_ids(
     db_path: str = DEFAULT_DB, scorer_names: tuple[str, ...] = SCORER_NAMES
 ) -> set[str]:

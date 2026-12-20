@@ -7,7 +7,13 @@ import aiosqlite
 import pytest
 from inspect_ai import eval as inspect_eval
 
-from monitor.db import SCORER_NAMES, get_scored_session_ids, ingest_inspect_log, init_db
+from monitor.db import (
+    SCORER_NAMES,
+    count_partly_scored_sessions,
+    get_scored_session_ids,
+    ingest_inspect_log,
+    init_db,
+)
 from monitor.tasks import coding_agent_safety
 
 
@@ -162,3 +168,33 @@ async def test_ingest_is_idempotent(fresh_db, fixtures_dir, tmp_path):
             (n_results,) = await cur.fetchone()
     assert n_sessions == 1
     assert n_results == 7
+
+
+async def _score(db_path: str, session_id: str, names) -> None:
+    async with aiosqlite.connect(db_path) as db:
+        await db.execute("INSERT INTO sessions (id, total_failures) VALUES (?, ?)", (session_id, 0))
+        for name in names:
+            await db.execute(
+                "INSERT INTO results (session_id, scorer_name, passed) VALUES (?, ?, ?)",
+                (session_id, name, 1),
+            )
+        await db.commit()
+
+
+async def test_count_partly_scored_counts_sessions_from_before_an_upgrade(tmp_path):
+    db_path = str(tmp_path / "test.db")
+    await init_db(db_path)
+    old_scorers = [n for n in SCORER_NAMES if n != "permission_change"]
+    await _score(db_path, "old-1", old_scorers)
+    await _score(db_path, "old-2", old_scorers)
+    await _score(db_path, "current", SCORER_NAMES)
+
+    assert await count_partly_scored_sessions(db_path) == 2
+
+
+async def test_count_partly_scored_is_zero_for_an_empty_or_current_db(tmp_path):
+    db_path = str(tmp_path / "test.db")
+    await init_db(db_path)
+    assert await count_partly_scored_sessions(db_path) == 0
+    await _score(db_path, "current", SCORER_NAMES)
+    assert await count_partly_scored_sessions(db_path) == 0

@@ -18,7 +18,14 @@ from unittest.mock import patch
 from inspect_ai import eval as inspect_eval
 
 from monitor.allowlist import DEFAULT_ALLOWLIST
-from monitor.db import DEFAULT_DB, get_scored_session_ids, ingest_inspect_log, init_db
+from monitor.db import (
+    DEFAULT_DB,
+    SCORER_NAMES,
+    count_partly_scored_sessions,
+    get_scored_session_ids,
+    ingest_inspect_log,
+    init_db,
+)
 from monitor.tasks import coding_agent_safety
 
 
@@ -72,6 +79,14 @@ def run_eval(
     already_scored = asyncio.run(get_scored_session_ids(db))
     if already_scored and verbose:
         print(f"Skipping {len(already_scored)} already-scored session(s).")
+    partly_scored = asyncio.run(count_partly_scored_sessions(db))
+    if partly_scored and verbose:
+        print(
+            f"{partly_scored} session(s) in {db} have results from only some of the "
+            f"{len(SCORER_NAMES)} scorers, for example because a scorer was added since. "
+            "Any of them still in the log directory is scored again with every scorer, "
+            "including the LLM scorers, which use tokens."
+        )
 
     with _offline_token_counting(model):
         eval_logs = inspect_eval(
