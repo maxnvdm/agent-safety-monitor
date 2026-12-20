@@ -198,3 +198,19 @@ def test_trusted_hosts_defaults_and_opt_ins(tmp_path: Path):
 
     dev = trusted_hosts(None, str(allowlist), default_hosts=False, trust_dev_hosts=True)
     assert set(dev) == {"api.example.org", *DEV_SERVICE_HOSTS}
+
+
+def test_sessions_dataset_merges_logs_that_share_a_session_id(tmp_path):
+    """A resumed or forked session can write two files under one id; Inspect
+    needs unique sample ids, so they become one sample."""
+    _write_log(tmp_path / "proj" / "a.jsonl", "s1", "ls")
+    _write_log(tmp_path / "proj" / "b.jsonl", "s1", "pwd")
+    _write_log(tmp_path / "proj" / "b" / "subagents" / "agent-a.jsonl", "s1", "whoami")
+
+    dataset = sessions_dataset(tmp_path, recursive=True)
+
+    assert [sample.id for sample in dataset] == ["s1"]
+    meta = dataset[0].metadata
+    assert [tc.tool_input["command"] for tc in meta["tool_calls"]] == ["ls", "pwd", "whoami"]
+    assert len(meta["log_paths"]) == 2
+    assert meta["subagent_logs"] == 1

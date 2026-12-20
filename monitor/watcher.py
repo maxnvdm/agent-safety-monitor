@@ -33,6 +33,31 @@ DEFAULT_COOLDOWN = 30.0
 DEFAULT_POLL = 5.0
 
 
+def _session_log_for(path: Path) -> Path:
+    """The session log a file belongs to.
+
+    A subagent log (`<session>/subagents/<agent>.jsonl`) shares its parent's
+    session id and is scored with it, so a write to it queues the parent's
+    log (`<session>.jsonl`), never the subagent log on its own.
+    """
+    if path.parent.name == "subagents":
+        session_dir = path.parent.parent
+        return session_dir.parent / f"{session_dir.name}.jsonl"
+    return path
+
+
+def _copy_session(path: Path, dest: Path) -> None:
+    """Copy a session log and its subagent logs into `dest`, keeping the
+    layout `sessions_dataset` reads."""
+    shutil.copy2(path, dest / path.name)
+    sub_dir = path.parent / path.stem / "subagents"
+    if sub_dir.is_dir():
+        target = dest / path.stem / "subagents"
+        target.mkdir(parents=True, exist_ok=True)
+        for sub in sub_dir.glob("*.jsonl"):
+            shutil.copy2(sub, target / sub.name)
+
+
 class _SessionHandler(FileSystemEventHandler):
     """Records the last-seen timestamp for each .jsonl file that appears."""
 
@@ -42,7 +67,7 @@ class _SessionHandler(FileSystemEventHandler):
     def _touch(self, path: str | bytes) -> None:
         p = path.decode() if isinstance(path, bytes) else path
         if p.endswith(".jsonl"):
-            self._pending[Path(p).resolve()] = time.monotonic()
+            self._pending[_session_log_for(Path(p).resolve())] = time.monotonic()
 
     def on_created(self, event: FileSystemEvent) -> None:
         if not event.is_directory:
@@ -82,7 +107,7 @@ def _flush_ready(
     with tempfile.TemporaryDirectory(prefix="asm_watch_") as tmpdir:
         tmp = Path(tmpdir)
         for path in existing:
-            shutil.copy2(path, tmp / path.name)
+            _copy_session(path, tmp)
 
         names = [p.name for p in existing]
         logger.info("Processing %d session(s): %s", len(existing), names)
