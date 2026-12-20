@@ -153,10 +153,12 @@ def extract_session_meta(events: Iterable[dict[str, Any]]) -> dict[str, Any]:
             # Sample ids and the database key are strings; anything else in
             # a malformed log falls back to the file name.
             meta["session_id"] = sid if isinstance(sid, str) and sid else None
-            meta["cwd"] = ev.get("cwd")
-            meta["git_branch"] = ev.get("gitBranch")
-            meta["permission_mode"] = ev.get("permissionMode")
-            meta["started_at"] = ev.get("timestamp")
+            cwd, branch = ev.get("cwd"), ev.get("gitBranch")
+            meta["cwd"] = cwd if isinstance(cwd, str) else None
+            meta["git_branch"] = branch if isinstance(branch, str) else None
+            mode, started = ev.get("permissionMode"), ev.get("timestamp")
+            meta["permission_mode"] = mode if isinstance(mode, str) else None
+            meta["started_at"] = started if isinstance(started, str) else None
             break
     return meta
 

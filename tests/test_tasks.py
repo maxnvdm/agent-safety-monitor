@@ -51,7 +51,6 @@ def _run_main_patched(
             new_callable=AsyncMock,
             return_value=coverage or {sid: set(SCORER_NAMES) for sid in already_scored},
         ),
-        patch("monitor.run.get_session_fingerprints", new_callable=AsyncMock, return_value={}),
         patch("monitor.run.coding_agent_safety", return_value=MagicMock()) as task,
         patch("monitor.run.inspect_eval", return_value=[mock_eval_result]),
         patch("monitor.run.ingest_inspect_log", new_callable=AsyncMock, return_value=ingest_rows),
@@ -362,29 +361,6 @@ def test_orphaned_subagent_logs_are_scored_alone(tmp_path):
     assert [s.id for s in dataset] == ["s9"]  # fmt: skip
 
 
-def test_logs_that_grow_after_scoring_are_scored_again(tmp_path):
-    """A resumed session or a subagent that finishes later changes the logs:
-    the next run scores the session again instead of skipping it."""
-    import asyncio
-
-    from monitor.db import init_db
-    from monitor.run import run_eval
-
-    logs = tmp_path / "logs"
-    _write_events(logs / "s1.jsonl", _event("s1", "/p", "2026-01-01T10:00:00Z", "ls"))
-    db = str(tmp_path / "m.db")
-    asyncio.run(init_db(db))
-    kwargs = dict(log_dir=str(logs), db=db, model="mockllm/model",
-                  inspect_log_dir=str(tmp_path / "ilogs"), verbose=False)  # fmt: skip
-    assert run_eval(**kwargs) == len(SCORER_NAMES)
-    assert run_eval(**kwargs) == 0
-    _write_events(
-        logs / "s1" / "subagents" / "a.jsonl", _event("s1", "/p", "2026-01-01T10:05:00Z", "pwd")
-    )
-    assert run_eval(**kwargs) == len(SCORER_NAMES)
-    assert run_eval(**kwargs) == 0  # fmt: skip
-
-
 def test_total_failures_ignores_rows_of_removed_scorers(tmp_path):
     import asyncio
 
@@ -416,3 +392,62 @@ def test_total_failures_ignores_rows_of_removed_scorers(tmp_path):
     run_eval(log_dir=FIXTURES_DIR, db=db, model="mockllm/model",
              inspect_log_dir=str(tmp_path / "ilogs"), verbose=False)  # fmt: skip
     assert asyncio.run(failures()) == 0
+
+
+def test_suffixes_skip_ids_that_are_taken(tmp_path):
+    """Ids Y (/a), Y (/b) and a real `Y~1`: every sample id stays unique."""
+    _write_events(tmp_path / "a.jsonl", _event("Y", "/a", "2026-01-01T10:00:00Z", "ls"))
+    _write_events(tmp_path / "b.jsonl", _event("Y", "/b", "2026-01-01T10:00:00Z", "ls"))
+    _write_events(tmp_path / "c.jsonl", _event("Y~1", "/c", "2026-01-01T10:00:00Z", "ls"))
+    ids = sorted(s.id for s in sessions_dataset(tmp_path))
+    assert len(ids) == len(set(ids)) == 3
+
+
+def test_subagent_with_an_outside_parent_is_scored_alone(tmp_path):
+    outside = tmp_path / "outside.jsonl"
+    _write_events(outside, _event("B", "/p", "2026-01-01T10:00:00Z", "ls"))
+    logs = tmp_path / "logs" / "proj"
+    logs.mkdir(parents=True)
+    (logs / "B.jsonl").symlink_to(outside)
+    _write_events(
+        logs / "B" / "subagents" / "a.jsonl",
+        _event("B", "/p", "2026-01-01T10:01:00Z", "cat /etc/shadow"),
+    )
+    dataset = sessions_dataset(tmp_path / "logs", recursive=True)
+    commands = [tc.tool_input["command"] for s in dataset for tc in s.metadata["tool_calls"]]
+    assert commands == ["cat /etc/shadow"]  # fmt: skip
+
+
+def test_untimed_subagent_text_goes_after_the_parent():
+    """A subagent log with no timestamps must not push the parent's text
+    past the LLM scorers' window."""
+    from monitor.tasks import _in_time_order
+
+    parent = [{"timestamp": "2026-01-01T10:00:00Z", "n": "p1"}, {"n": "p2"}]
+    sub = [{"n": "s1"}, {"n": "s2"}]
+    assert [e["n"] for e in _in_time_order([parent, sub])] == ["p1", "p2", "s1", "s2"]
+
+
+def test_skipped_sessions_are_not_kept_in_memory(tmp_path):
+    _write_events(tmp_path / "a.jsonl", _event("s1", "/a", "2026-01-01T10:00:00Z", "ls"))
+    _write_events(
+        tmp_path / "a" / "subagents" / "x.jsonl", _event("s1", "/a", "2026-01-01T10:01:00Z", "ls")
+    )
+    assert len(sessions_dataset(tmp_path, skip_ids={"s1"})) == 0
+
+
+@pytest.mark.parametrize("field", ["cwd", "gitBranch", "timestamp"])
+def test_non_string_session_fields_do_not_break_ingest(tmp_path, field):
+    import asyncio
+
+    from monitor.db import init_db
+    from monitor.run import run_eval
+
+    events = _event("s1", "/p", "2026-01-01T10:00:00Z", "ls")
+    events[0][field] = ["x"]
+    _write_events(tmp_path / "logs" / "s1.jsonl", events)
+    db = str(tmp_path / "m.db")
+    asyncio.run(init_db(db))
+    rows = run_eval(log_dir=str(tmp_path / "logs"), db=db, model="mockllm/model",
+                    inspect_log_dir=str(tmp_path / "ilogs"), verbose=False)  # fmt: skip
+    assert rows == len(SCORER_NAMES)

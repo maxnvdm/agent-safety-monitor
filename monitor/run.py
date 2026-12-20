@@ -23,7 +23,6 @@ from monitor.db import (
     DEFAULT_DB,
     SCORER_NAMES,
     get_scorer_coverage,
-    get_session_fingerprints,
     ingest_inspect_log,
     init_db,
     missing_scorers,
@@ -76,7 +75,6 @@ def run_eval(
     Path(inspect_log_dir).mkdir(parents=True, exist_ok=True)
 
     coverage = asyncio.run(get_scorer_coverage(db))
-    fingerprints = asyncio.run(get_session_fingerprints(db))
     partial = missing_scorers(coverage)
     if verbose and coverage:
         done = len(coverage) - sum(len(ids) for ids in partial.values())
@@ -89,7 +87,6 @@ def run_eval(
                 allowed_hosts=allowed_hosts or [],
                 allowlist_path=allowlist_path,
                 recursive=recursive,
-                fingerprints=fingerprints,
                 **kwargs,
             )
         except ValueError as e:
@@ -100,7 +97,7 @@ def run_eval(
         with _offline_token_counting(model):
             return list(inspect_eval(task, model=model, log_dir=inspect_log_dir))
 
-    # New sessions, and ones whose logs changed since, get every scorer.
+    # New sessions get every scorer.
     eval_logs = run(skip_ids=list(coverage))
     # Sessions scored before get only the scorers they lack.
     for lacking, session_ids in sorted(partial.items(), key=lambda kv: sorted(kv[0])):
