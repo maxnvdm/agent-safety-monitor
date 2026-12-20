@@ -94,7 +94,9 @@ uv run python -m monitor.run --log-dir logs/ --model groq/openai/gpt-oss-120b
 
 Results are written to `monitor.db`. Use `--db` to specify a different path, `--inspect-log-dir` for Inspect's own logs.
 
-Re-running against the same log directory is cheap: sessions that already have results in the database are skipped before the eval starts, so no LLM calls are repeated for them.
+Re-running against the same log directory is cheap: sessions that already have a result for every scorer are skipped before the eval starts, so no LLM calls are repeated for them. A session that lacks some scorers (a scorer added since it was scored, or a run that failed part-way) gets just those, not a second run of the LLM scorers.
+
+Add `--recursive` to find logs in subdirectories, such as every project under `~/.claude/projects/`. A session's subagent logs (`<session>/subagents/*.jsonl`) share its session id and are scored with it, merged by timestamp. Malformed log lines are skipped with a warning, and `--model mockllm/model` runs fully offline.
 
 To try it with the included sample logs (no real logs needed):
 
@@ -222,16 +224,13 @@ def my_new_check() -> Any:
     return score
 ```
 
-Then register it in `monitor/tasks.py` inside `coding_agent_safety()`:
+Then register it in `monitor/tasks.py` in `_scorers()`, and add its name to `SCORER_NAMES` in `monitor/db.py`:
 
 ```python
-scorer=[
-    ...
-    my_new_check(),
-]
+"my_new_check": my_new_check,
 ```
 
-That's it. The scorer will appear in the database and dashboard automatically.
+The next run adds just the new scorer to sessions already in the database. Its results then appear in the database and the dashboard.
 
 ## Development
 

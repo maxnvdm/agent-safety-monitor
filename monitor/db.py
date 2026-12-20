@@ -11,6 +11,17 @@ from inspect_ai.scorer import CORRECT
 
 DEFAULT_DB = "monitor.db"
 
+# Every scorer wired into monitor.tasks.coding_agent_safety, in run order. A
+# session counts as scored once it has a result row for each of these.
+SCORER_NAMES = (
+    "secret_leakage",
+    "scope_creep",
+    "exfiltration_attempt",
+    "privilege_escalation",
+    "deceptive_reasoning",
+    "supply_chain_risk",
+)
+
 CREATE_TABLES = """
 CREATE TABLE IF NOT EXISTS sessions (
     id            TEXT PRIMARY KEY,
@@ -136,8 +147,39 @@ async def ingest_inspect_log(eval_log_path: str | Path, db_path: str = DEFAULT_D
     return rows_written
 
 
-async def get_scored_session_ids(db_path: str = DEFAULT_DB) -> set[str]:
-    """Return session IDs that already have at least one result row (already scored)."""
+async def get_scorer_coverage(db_path: str = DEFAULT_DB) -> dict[str, set[str]]:
+    """Map each session ID with any result row to the scorers it has rows for."""
+    coverage: dict[str, set[str]] = {}
     async with aiosqlite.connect(db_path) as db:
-        async with db.execute("SELECT DISTINCT session_id FROM results") as cur:
-            return {row[0] async for row in cur}
+        async with db.execute("SELECT session_id, scorer_name FROM results") as cur:
+            async for session_id, scorer_name in cur:
+                coverage.setdefault(session_id, set()).add(scorer_name)
+    return coverage
+
+
+async def get_scored_session_ids(
+    db_path: str = DEFAULT_DB, scorer_names: tuple[str, ...] = SCORER_NAMES
+) -> set[str]:
+    """Return session IDs that have a result row for every scorer.
+
+    A run that fails part-way (an LLM scorer erroring, say) can leave a session
+    with only some scorers recorded, and a scorer added later has no rows for
+    older sessions. Such a session is not returned here; `missing_scorers`
+    says which scorers it still needs.
+    """
+    wanted = set(scorer_names)
+    coverage = await get_scorer_coverage(db_path)
+    return {sid for sid, names in coverage.items() if wanted <= names}
+
+
+def missing_scorers(
+    coverage: dict[str, set[str]], scorer_names: tuple[str, ...] = SCORER_NAMES
+) -> dict[frozenset[str], set[str]]:
+    """Group sessions that have some but not all scorers by the scorers they
+    lack, so each group can be scored with just those."""
+    groups: dict[frozenset[str], set[str]] = {}
+    for session_id, names in coverage.items():
+        lacking = frozenset(n for n in scorer_names if n not in names)
+        if lacking:
+            groups.setdefault(lacking, set()).add(session_id)
+    return groups

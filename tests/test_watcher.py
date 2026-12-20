@@ -403,3 +403,31 @@ def test_main_block_calls_main(monkeypatch) -> None:
         watcher_module.main()
 
     mock_main.assert_called_once()
+
+
+def test_handler_queues_parent_log_for_subagent_writes(tmp_path: Path) -> None:
+    pending: dict[Path, float] = {}
+    handler = _SessionHandler(pending)
+    sub = tmp_path / "s1" / "subagents" / "agent-a.jsonl"
+    handler.on_modified(_fake_event(str(sub)))
+    assert list(pending) == [(tmp_path / "s1.jsonl").resolve()]
+
+
+def test_flush_copies_subagent_logs_with_their_parent(tmp_path: Path) -> None:
+    parent = tmp_path / "s1.jsonl"
+    parent.write_text('{"type":"user"}\n')
+    sub = tmp_path / "s1" / "subagents" / "agent-a.jsonl"
+    sub.parent.mkdir(parents=True)
+    sub.write_text('{"type":"user"}\n')
+    pending: dict[Path, float] = {parent: time.monotonic() - 20.0}
+    seen: list[list[str]] = []
+
+    def fake_run_eval(**kwargs):
+        root = Path(kwargs["log_dir"])
+        seen.append(sorted(str(p.relative_to(root)) for p in root.rglob("*.jsonl")))
+        return 1
+
+    with patch("monitor.watcher.run_eval", side_effect=fake_run_eval):
+        _flush_ready(pending, **_flush_kwargs())
+
+    assert seen == [["s1.jsonl", "s1/subagents/agent-a.jsonl"]]

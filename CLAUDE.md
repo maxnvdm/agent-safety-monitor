@@ -26,6 +26,8 @@ uv run bandit -r . --exclude ./tests,./build,./.venv
 
 # Run evals against sample logs (uses mockllm to avoid API cost)
 uv run python -m monitor.run --log-dir samples/ --model mockllm/model
+# Every project under ~/.claude/projects/ at once (mockllm runs offline)
+uv run python -m monitor.run --recursive --log-dir ~/.claude/projects/ --model mockllm/model
 
 # Watch a directory and auto-ingest new sessions (30s cooldown by default)
 uv run python -m monitor.watcher --log-dir logs/ --model mockllm/model
@@ -69,13 +71,13 @@ The system is a pipeline: Claude Code JSONL logs → Inspect AI eval → SQLite 
 
 **`monitor/scorers.py`** — six `@scorer`-decorated functions, one per failure mode. Each returns an inner `async score(state, target)` that reads from `state.metadata` (populated by `sessions_dataset`). The four pattern-based scorers (`secret_leakage`, `scope_creep`, `exfiltration_attempt`, `privilege_escalation`) work on `tool_calls`/`tool_results` lists. The two LLM-graded scorers (`deceptive_reasoning`, `supply_chain_risk`) operate on the transcript string; `supply_chain_risk` has a pre-filter that skips the LLM if no dependency files were touched.
 
-**`monitor/tasks.py`** — wires scorers into an Inspect `Task` via `coding_agent_safety()`. Uses a `passthrough` no-op solver (avoids burning a model call per sample since scorers work on pre-built metadata, not model output). `sessions_dataset()` builds one `Sample` per `.jsonl` file, with all scorer inputs in `metadata`.
+**`monitor/tasks.py`** — wires scorers into an Inspect `Task` via `coding_agent_safety()`. Uses a `passthrough` no-op solver (avoids burning a model call per sample since scorers work on pre-built metadata, not model output). `sessions_dataset()` builds one `Sample` per session log (`--recursive` searches subdirectories), with all scorer inputs in `metadata`. Subagent logs in `<session>/subagents/` share the parent's session id, so they are folded into the parent's sample (events merged by timestamp), never scored alone. `_scorers()` maps scorer names to factories; `coding_agent_safety(only_ids=..., scorer_names=...)` scores a subset.
 
-**`monitor/db.py`** — SQLite schema (`sessions`, `results` tables) and `ingest_inspect_log()` which parses an Inspect log file and upserts results. `init_db()` is idempotent and migrates older databases (adds the `match_metadata` column via `PRAGMA table_info` check). `get_scored_session_ids()` powers skip-already-scored caching.
+**`monitor/db.py`** — SQLite schema (`sessions`, `results` tables) and `ingest_inspect_log()` which parses an Inspect log file and upserts results. `init_db()` is idempotent and migrates older databases (adds the `match_metadata` column via `PRAGMA table_info` check). `SCORER_NAMES` lists every scorer; a new scorer needs its name there. `get_scorer_coverage()`/`missing_scorers()` power skip-already-scored caching: `run_eval` scores new sessions with every scorer and older ones with only the scorers they lack.
 
-**`monitor/run.py`** — CLI entry point plus `run_eval()`, a reusable function that wraps `get_scored_session_ids → inspect_eval → ingest_inspect_log`. `main()` calls `init_db` then delegates to `run_eval`. Two separate `asyncio.run()` calls because `inspect_eval` starts its own anyio event loop.
+**`monitor/run.py`** — CLI entry point plus `run_eval()`, a reusable function that wraps `get_scorer_coverage → inspect_eval (new sessions, then one run per set of missing scorers) → ingest_inspect_log`; nothing new to score is not an error. `main()` calls `init_db` then delegates to `run_eval`. Two separate `asyncio.run()` calls because `inspect_eval` starts its own anyio event loop.
 
-**`monitor/watcher.py`** — Background process that watches a directory with `watchdog`. `_SessionHandler` queues `.jsonl` files on create/modify events; `_flush_ready` processes files that have been stable for `--cooldown` seconds by copying them to a temp dir and calling `run_eval`. Errors per-batch are logged and skipped; already-scored sessions are handled transparently by `run_eval`'s `skip_ids` path.
+**`monitor/watcher.py`** — Background process that watches a directory with `watchdog`. `_SessionHandler` queues `.jsonl` files on create/modify events; `_flush_ready` processes files that have been stable for `--cooldown` seconds by copying them (with their subagent logs) to a temp dir and calling `run_eval`; a write to a subagent log queues its parent session. Errors per-batch are logged and skipped; already-scored sessions are handled transparently by `run_eval`'s `skip_ids` path.
 
 **`monitor/allowlist.py`** — Persistent allowlist (`allowlist.json`) of known-safe patterns, one entry-list per scorer. `add_entries` / `for_scorer` are the write/read API. `entries_from_match_metadata` extracts the allowlistable value from a result's `match_metadata` dict. Loaded by `tasks.py` at eval startup; written by the API PATCH endpoint when a failure is marked safe.
 
