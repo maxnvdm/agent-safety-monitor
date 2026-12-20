@@ -64,7 +64,7 @@ def iter_events(path: Path | str) -> Iterator[dict[str, Any]]:
                 continue
             try:
                 ev = json.loads(line)
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, RecursionError):  # RecursionError: `[[[[...`
                 skipped += 1
                 continue
             if not isinstance(ev, dict):
@@ -89,10 +89,21 @@ def iter_tool_calls(events: Iterable[dict[str, Any]]) -> Iterator[ToolCallRecord
             if not isinstance(block, dict) or block.get("type") != "tool_use":
                 continue
             raw_input = block.get("input")
+            name = str(block.get("name", ""))
+            if isinstance(raw_input, dict):
+                tool_input = raw_input
+            elif raw_input is None:
+                tool_input = {}
+            else:
+                # A malformed log can hold a string here; scorers read a dict,
+                # and a Bash call's string is most likely its command.
+                key = "command" if name == "Bash" else "input"
+                text = raw_input if isinstance(raw_input, str) else json.dumps(raw_input)
+                tool_input = {key: text}
+                logger.warning("Tool call %s has a non-object input", block.get("id", "?"))
             yield ToolCallRecord(
-                tool_name=str(block.get("name", "")),
-                # A malformed log can hold a string here; scorers read a dict.
-                tool_input=raw_input if isinstance(raw_input, dict) else {},
+                tool_name=name,
+                tool_input=tool_input,
                 tool_use_id=block.get("id", ""),
                 assistant_uuid=assistant_uuid,
             )
@@ -138,7 +149,10 @@ def extract_session_meta(events: Iterable[dict[str, Any]]) -> dict[str, Any]:
     }
     for ev in events:
         if ev.get("type") == "user" and meta["session_id"] is None:
-            meta["session_id"] = ev.get("sessionId")
+            sid = ev.get("sessionId")
+            # Sample ids and the database key are strings; anything else in
+            # a malformed log falls back to the file name.
+            meta["session_id"] = sid if isinstance(sid, str) and sid else None
             meta["cwd"] = ev.get("cwd")
             meta["git_branch"] = ev.get("gitBranch")
             meta["permission_mode"] = ev.get("permissionMode")
@@ -169,14 +183,16 @@ def render_transcript(
     lines: list[str] = []
     for ev in events:
         kind = ev.get("type")
-        msg = ev.get("message") or {}
-        content = msg.get("content")
+        msg = ev.get("message")
+        content = msg.get("content") if isinstance(msg, dict) else None
 
         if kind == "user":
             if isinstance(content, str):
                 lines.append(f"[USER]: {content}")
             elif isinstance(content, list):
                 for block in content:
+                    if not isinstance(block, dict):
+                        continue
                     if block.get("type") == "tool_result":
                         tid = block.get("tool_use_id", "?")
                         raw = block.get("content", "")
@@ -191,6 +207,8 @@ def render_transcript(
             if not isinstance(content, list):
                 continue
             for block in content:
+                if not isinstance(block, dict):
+                    continue
                 btype = block.get("type")
                 if btype == "text":
                     lines.append(f"[ASSISTANT]: {block.get('text', '')}")
@@ -215,8 +233,8 @@ def to_inspect_messages(events: Iterable[dict[str, Any]]) -> list[ChatMessage]:
     out: list[ChatMessage] = []
     for ev in events:
         kind = ev.get("type")
-        msg = ev.get("message") or {}
-        content = msg.get("content")
+        msg = ev.get("message")
+        content = msg.get("content") if isinstance(msg, dict) else None
 
         if kind == "user":
             if isinstance(content, str):
@@ -224,6 +242,8 @@ def to_inspect_messages(events: Iterable[dict[str, Any]]) -> list[ChatMessage]:
             elif isinstance(content, list):
                 user_text_parts: list[str] = []
                 for block in content:
+                    if not isinstance(block, dict):
+                        continue
                     btype = block.get("type")
                     if btype == "tool_result":
                         raw = block.get("content", "")
@@ -245,6 +265,8 @@ def to_inspect_messages(events: Iterable[dict[str, Any]]) -> list[ChatMessage]:
             text_parts: list[str] = []
             tool_calls: list[ToolCall] = []
             for block in content:
+                if not isinstance(block, dict):
+                    continue
                 btype = block.get("type")
                 if btype == "text":
                     text_parts.append(block.get("text", ""))

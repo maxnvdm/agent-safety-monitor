@@ -31,7 +31,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     started_at    TEXT,
     ran_at        TEXT,
     transcript    TEXT,
-    total_failures INTEGER DEFAULT 0
+    total_failures INTEGER DEFAULT 0,
+    log_fingerprint TEXT
 );
 
 CREATE TABLE IF NOT EXISTS results (
@@ -52,6 +53,10 @@ _MIGRATE_MATCH_METADATA = """
 ALTER TABLE results ADD COLUMN match_metadata TEXT;
 """
 
+_MIGRATE_LOG_FINGERPRINT = """
+ALTER TABLE sessions ADD COLUMN log_fingerprint TEXT;
+"""
+
 _MIGRATE_MARKED_SAFE = """
 ALTER TABLE results ADD COLUMN marked_safe INTEGER NOT NULL DEFAULT 0;
 """
@@ -66,6 +71,10 @@ async def init_db(db_path: str = DEFAULT_DB) -> None:
             await db.execute(_MIGRATE_MATCH_METADATA)
         if "marked_safe" not in cols:
             await db.execute(_MIGRATE_MARKED_SAFE)
+        async with db.execute("PRAGMA table_info(sessions)") as cur:
+            session_cols = {row[1] async for row in cur}
+        if "log_fingerprint" not in session_cols:
+            await db.execute(_MIGRATE_LOG_FINGERPRINT)
         await db.commit()
 
 
@@ -88,15 +97,17 @@ async def ingest_inspect_log(eval_log_path: str | Path, db_path: str = DEFAULT_D
             await db.execute(
                 """
                 INSERT INTO sessions
-                    (id, log_path, cwd, git_branch, started_at, ran_at, transcript, total_failures)
-                VALUES (?, ?, ?, ?, ?, ?, ?, 0)
+                    (id, log_path, cwd, git_branch, started_at, ran_at, transcript, total_failures,
+                     log_fingerprint)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     log_path = excluded.log_path,
                     cwd = excluded.cwd,
                     git_branch = excluded.git_branch,
                     started_at = excluded.started_at,
                     ran_at = excluded.ran_at,
-                    transcript = excluded.transcript
+                    transcript = excluded.transcript,
+                    log_fingerprint = COALESCE(excluded.log_fingerprint, sessions.log_fingerprint)
                 """,
                 (
                     session_id,
@@ -106,6 +117,7 @@ async def ingest_inspect_log(eval_log_path: str | Path, db_path: str = DEFAULT_D
                     session_meta.get("started_at"),
                     ran_at,
                     meta.get("transcript", ""),
+                    meta.get("log_fingerprint"),
                 ),
             )
 
@@ -137,9 +149,10 @@ async def ingest_inspect_log(eval_log_path: str | Path, db_path: str = DEFAULT_D
                 UPDATE sessions SET total_failures = (
                     SELECT COUNT(*) FROM results
                     WHERE session_id = ? AND passed = 0 AND marked_safe = 0
+                      AND scorer_name IN ({names})
                 ) WHERE id = ?
-                """,
-                (session_id, session_id),
+                """.format(names=",".join("?" for _ in SCORER_NAMES)),  # nosec B608
+                (session_id, *SCORER_NAMES, session_id),
             )
 
         await db.commit()
@@ -155,6 +168,16 @@ async def get_scorer_coverage(db_path: str = DEFAULT_DB) -> dict[str, set[str]]:
             async for session_id, scorer_name in cur:
                 coverage.setdefault(session_id, set()).add(scorer_name)
     return coverage
+
+
+async def get_session_fingerprints(db_path: str = DEFAULT_DB) -> dict[str, str]:
+    """Map each session ID to the fingerprint of the logs it was scored from
+    (sessions scored before fingerprints were kept have none)."""
+    async with aiosqlite.connect(db_path) as db:
+        async with db.execute(
+            "SELECT id, log_fingerprint FROM sessions WHERE log_fingerprint IS NOT NULL"
+        ) as cur:
+            return {row[0]: row[1] async for row in cur}
 
 
 async def get_scored_session_ids(

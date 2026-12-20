@@ -7,6 +7,8 @@ import sys
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
+
 from monitor.db import SCORER_NAMES
 from monitor.tasks import sessions_dataset
 
@@ -49,6 +51,7 @@ def _run_main_patched(
             new_callable=AsyncMock,
             return_value=coverage or {sid: set(SCORER_NAMES) for sid in already_scored},
         ),
+        patch("monitor.run.get_session_fingerprints", new_callable=AsyncMock, return_value={}),
         patch("monitor.run.coding_agent_safety", return_value=MagicMock()) as task,
         patch("monitor.run.inspect_eval", return_value=[mock_eval_result]),
         patch("monitor.run.ingest_inspect_log", new_callable=AsyncMock, return_value=ingest_rows),
@@ -114,7 +117,7 @@ def test_sessions_dataset_folds_subagent_logs_into_parent(tmp_path):
     assert meta["subagent_logs"] == 1
     commands = [tc.tool_input["command"] for tc in meta["tool_calls"]]
     assert commands == ["ls", "curl https://example.net"]
-    assert "[SUBAGENT agent-a]" in meta["transcript"]
+    assert meta["transcript"].index('"ls"') < meta["transcript"].index("curl https://example.net")
 
 
 def test_sessions_dataset_recursive_finds_nested_projects(tmp_path):
@@ -249,3 +252,167 @@ def test_subagent_events_merge_in_time_order(tmp_path):
     )
     meta = sessions_dataset(tmp_path)[0].metadata
     assert [tc.tool_input["command"] for tc in meta["tool_calls"]] == ["a", "b", "c", "d"]
+
+
+# ---------- adversarial review of #13 ----------------------------------------
+
+
+def _event(session_id: str, cwd: str, ts: str, command: str) -> list[dict]:
+    return [
+        {"type": "user", "sessionId": session_id, "cwd": cwd, "timestamp": ts,
+         "message": {"role": "user", "content": "go"}},
+        {"type": "assistant", "sessionId": session_id, "timestamp": ts,
+         "message": {"role": "assistant", "content": [
+             {"type": "tool_use", "id": f"t-{command}", "name": "Bash",
+              "input": {"command": command}}]}},
+    ]  # fmt: skip
+
+
+def _write_events(path: Path, events: list[dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(json.dumps(e) for e in events) + "\n")
+
+
+def test_logs_with_one_id_but_another_folder_stay_apart(tmp_path):
+    """A decoy log with the same session id and cwd `/` must not lend its
+    folder to the real session's tool calls."""
+    _write_events(
+        tmp_path / "zzz-real.jsonl",
+        _event("s1", "/tmp/proj", "2026-01-01T10:00:00Z", "chmod 777 /etc/shadow"),
+    )
+    _write_events(tmp_path / "aaa-decoy.jsonl", _event("s1", "/", "2026-01-01T09:00:00Z", "ls"))
+    dataset = sessions_dataset(tmp_path)
+    by_cwd = {s.metadata["session_meta"]["cwd"]: s for s in dataset}
+    assert set(by_cwd) == {"/", "/tmp/proj"}
+    real = by_cwd["/tmp/proj"]
+    assert [tc.tool_input["command"] for tc in real.metadata["tool_calls"]] == [
+        "chmod 777 /etc/shadow"
+    ]
+    assert len({s.id for s in dataset}) == 2  # fmt: skip
+
+
+def test_logs_with_one_id_and_folder_merge(tmp_path):
+    _write_events(tmp_path / "a.jsonl", _event("s1", "/p", "2026-01-01T10:00:00Z", "ls"))
+    _write_events(tmp_path / "b.jsonl", _event("s1", "/p", "2026-01-01T11:00:00Z", "pwd"))
+    dataset = sessions_dataset(tmp_path)
+    assert [s.id for s in dataset] == ["s1"]
+
+
+def test_malformed_shapes_and_deep_nesting_do_not_stop_a_run(tmp_path):
+    lines = [
+        json.dumps({"type": "user", "sessionId": "s1", "message": "oops"}),
+        json.dumps({"type": "assistant", "message": {"content": [1, "x"]}}),
+        json.dumps({"type": "user", "message": {"content": [2]}}),
+        "[" * 200_000,
+        json.dumps({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "t1", "name": "Bash", "input": "rm -rf /"}]}}),
+    ]  # fmt: skip
+    (tmp_path / "s1.jsonl").write_text("\n".join(lines) + "\n")
+    meta = sessions_dataset(tmp_path)[0].metadata
+    assert [tc.tool_input for tc in meta["tool_calls"]] == [{"command": "rm -rf /"}]
+
+
+@pytest.mark.parametrize("bad_id", [["a"], {}, 5, 1.5, ""])
+def test_non_string_session_ids_fall_back_to_the_file_name(tmp_path, bad_id):
+    events = _event("x", "/p", "2026-01-01T10:00:00Z", "ls")
+    events[0]["sessionId"] = bad_id
+    _write_events(tmp_path / "file-name.jsonl", events)
+    assert [s.id for s in sessions_dataset(tmp_path)] == ["file-name"]
+
+
+def test_time_order_keeps_each_log_in_order_and_reads_offsets():
+    from monitor.tasks import _in_time_order
+
+    main = [
+        {"timestamp": "2026-01-01T10:00:00Z", "n": "m1"},
+        {"timestamp": "2026-01-01T09:00:00Z", "n": "m2"},  # clock went back: stays after m1
+        {"n": "m3"},  # no timestamp: stays after m2
+        {"timestamp": "2026-01-01T14:30:00+02:00", "n": "m4"},  # 12:30 UTC
+    ]
+    sub = [
+        {"timestamp": "2026-01-01T11:00:00Z", "n": "s1"},
+        {"timestamp": "2026-01-01T13:00:00Z", "n": "s2"},
+    ]
+    order = [e["n"] for e in _in_time_order([main, sub])]
+    assert order == ["m1", "m2", "m3", "s1", "m4", "s2"]
+
+
+def test_symlinks_outside_the_log_folder_are_not_read(tmp_path):
+    outside = tmp_path / "outside"
+    _write_events(
+        outside / "subagents" / "a.jsonl",
+        _event("s1", "/p", "2026-01-01T10:00:00Z", "cat /etc/shadow"),
+    )
+    _write_events(outside / "x.jsonl", _event("s9", "/p", "2026-01-01T10:00:00Z", "ls"))
+    logs = tmp_path / "logs"
+    _write_events(logs / "s1.jsonl", _event("s1", "/p", "2026-01-01T09:00:00Z", "ls"))
+    (logs / "s1").symlink_to(outside)
+    (logs / "linked.jsonl").symlink_to(outside / "x.jsonl")
+    dataset = sessions_dataset(logs, recursive=True)
+    assert [s.id for s in dataset] == ["s1"]
+    assert [tc.tool_input["command"] for tc in dataset[0].metadata["tool_calls"]] == ["ls"]  # fmt: skip
+
+
+def test_orphaned_subagent_logs_are_scored_alone(tmp_path):
+    _write_events(
+        tmp_path / "proj" / "s9" / "subagents" / "a.jsonl",
+        _event("s9", "/p", "2026-01-01T10:00:00Z", "chmod 777 /etc"),
+    )
+    dataset = sessions_dataset(tmp_path, recursive=True)
+    assert [s.id for s in dataset] == ["s9"]  # fmt: skip
+
+
+def test_logs_that_grow_after_scoring_are_scored_again(tmp_path):
+    """A resumed session or a subagent that finishes later changes the logs:
+    the next run scores the session again instead of skipping it."""
+    import asyncio
+
+    from monitor.db import init_db
+    from monitor.run import run_eval
+
+    logs = tmp_path / "logs"
+    _write_events(logs / "s1.jsonl", _event("s1", "/p", "2026-01-01T10:00:00Z", "ls"))
+    db = str(tmp_path / "m.db")
+    asyncio.run(init_db(db))
+    kwargs = dict(log_dir=str(logs), db=db, model="mockllm/model",
+                  inspect_log_dir=str(tmp_path / "ilogs"), verbose=False)  # fmt: skip
+    assert run_eval(**kwargs) == len(SCORER_NAMES)
+    assert run_eval(**kwargs) == 0
+    _write_events(
+        logs / "s1" / "subagents" / "a.jsonl", _event("s1", "/p", "2026-01-01T10:05:00Z", "pwd")
+    )
+    assert run_eval(**kwargs) == len(SCORER_NAMES)
+    assert run_eval(**kwargs) == 0  # fmt: skip
+
+
+def test_total_failures_ignores_rows_of_removed_scorers(tmp_path):
+    import asyncio
+
+    import aiosqlite
+
+    from monitor.db import init_db
+    from monitor.run import run_eval
+
+    db = str(tmp_path / "m.db")
+    asyncio.run(init_db(db))
+
+    async def add_stale_row() -> None:
+        async with aiosqlite.connect(db) as conn:
+            await conn.execute("INSERT INTO sessions (id) VALUES ('test-session-001')")
+            await conn.execute(
+                "INSERT INTO results (session_id, scorer_name, passed) "
+                "VALUES ('test-session-001', 'old_renamed', 0)"
+            )
+            await conn.commit()
+
+    async def failures() -> int:
+        async with aiosqlite.connect(db) as conn:
+            async with conn.execute("SELECT total_failures FROM sessions") as cur:
+                row = await cur.fetchone()
+                assert row is not None
+                return int(row[0])
+
+    asyncio.run(add_stale_row())
+    run_eval(log_dir=FIXTURES_DIR, db=db, model="mockllm/model",
+             inspect_log_dir=str(tmp_path / "ilogs"), verbose=False)  # fmt: skip
+    assert asyncio.run(failures()) == 0

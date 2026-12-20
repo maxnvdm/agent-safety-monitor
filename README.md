@@ -94,9 +94,9 @@ uv run python -m monitor.run --log-dir logs/ --model groq/openai/gpt-oss-120b
 
 Results are written to `monitor.db`. Use `--db` to specify a different path, `--inspect-log-dir` for Inspect's own logs.
 
-Re-running against the same log directory is cheap: sessions that already have a result for every scorer are skipped before the eval starts, so no LLM calls are repeated for them. A session that lacks some scorers (a scorer added since it was scored, or a run that failed part-way) gets just those, not a second run of the LLM scorers.
+Re-running against the same log directory is cheap: sessions that already have a result for every scorer are skipped before the eval starts, so no LLM calls are repeated for them. A session that lacks some scorers (a scorer added since it was scored, or a run that failed part-way) gets just those, not a second run of the LLM scorers. A session whose logs changed since it was scored (a resumed session, a subagent that finished later) is scored again with every scorer.
 
-Add `--recursive` to find logs in subdirectories, such as every project under `~/.claude/projects/`. A session's subagent logs (`<session>/subagents/*.jsonl`) share its session id and are scored with it, merged by timestamp. Malformed log lines are skipped with a warning, and `--model mockllm/model` runs fully offline.
+Add `--recursive` to find logs in subdirectories, such as every project under `~/.claude/projects/`. A session's subagent logs (`<session>/subagents/*.jsonl`) share its session id and are scored with it, merged by timestamp (a subagent log with no session log is scored alone). Logs that share a session id and a working folder are one session; with different folders they are scored apart. Files that resolve outside `--log-dir` are not read. Malformed log lines and blocks are skipped with a warning, and `--model mockllm/model` runs fully offline.
 
 To try it with the included sample logs (no real logs needed):
 
