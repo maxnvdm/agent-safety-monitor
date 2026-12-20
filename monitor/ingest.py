@@ -11,6 +11,8 @@ tool results come back inside the *next* user event as
 from __future__ import annotations
 
 import json
+import logging
+import re
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,6 +25,8 @@ from inspect_ai.model import (
     ChatMessageUser,
 )
 from inspect_ai.tool import ToolCall
+
+logger = logging.getLogger(__name__)
 
 # ---------- data classes ----------------------------------------------------
 
@@ -46,13 +50,174 @@ class ToolResultRecord:
 
 
 def iter_events(path: Path | str) -> Iterator[dict[str, Any]]:
-    """Yield every JSON event from a Claude Code session log, one per line."""
-    with open(path) as f:
+    """Yield every JSON event from a Claude Code session log, one per line.
+
+    Real logs are not always clean: two Claude Code processes writing the same
+    file can interleave their writes and leave a line that is not valid JSON.
+    One bad line should not stop a whole eval run, so malformed lines (and
+    lines that are not JSON objects) are skipped with a warning.
+    """
+    skipped = 0
+    try:
+        f = open(path, encoding="utf-8", errors="replace")  # noqa: SIM115
+    except OSError as e:
+        logger.warning("Can't read %s: %s", path, e)
+        return
+    with f:
         for line in f:
             line = line.strip()
             if not line:
                 continue
-            yield json.loads(line)
+            ev = _load_line(line)
+            if not isinstance(ev, dict):
+                skipped += 1
+                continue
+            yield ev
+    if skipped:
+        logger.warning("Skipped %d malformed line(s) in %s", skipped, path)
+
+
+_MAX_DEPTH = 100
+_TOO_DEEP = "[nested too deep]"
+
+
+def _load_line(line: str) -> Any:
+    """One log line parsed, with anything nested deeper than any real log
+    cut short (see `_cap_depth`), or None when it isn't JSON."""
+    try:
+        value = json.loads(line)
+    except RecursionError:
+        # Too deep for the parser itself: cut the deep part from the text.
+        try:
+            value = json.loads(_strip_deep_text(line))
+        except (ValueError, RecursionError):
+            return None
+    except ValueError:  # not JSON, or an integer too long to convert
+        return None
+    if line.count("[") + line.count("{") > _MAX_DEPTH and _deeper_than(value, _MAX_DEPTH):
+        value = _cap_depth(value)
+    if _SURROGATE_ESCAPE_RE.search(line):
+        # A lone surrogate (`"\\ud800"`) can't be written out as UTF-8, and
+        # Inspect fails the whole eval on one in a key; escape them.
+        value = _escape_surrogates(value)
+    return value
+
+
+_SURROGATE_ESCAPE_RE = re.compile(r"\\u[dD][89a-fA-F]")
+
+
+def _escape_surrogates(value: Any) -> Any:
+    if isinstance(value, str):
+        return safe_text(value)
+    if isinstance(value, dict):
+        return {safe_text(k): _escape_surrogates(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_escape_surrogates(v) for v in value]
+    return value
+
+
+def _deeper_than(value: Any, limit: int) -> bool:
+    """True when `value` nests more than `limit` deep; stops at the first
+    such branch and copies nothing."""
+    stack: list[tuple[Any, int]] = [(value, 0)]
+    while stack:
+        item, depth = stack.pop()
+        if isinstance(item, dict | list):
+            if depth >= limit:
+                return True
+            children = item.values() if isinstance(item, dict) else item
+            stack.extend((child, depth + 1) for child in children)
+    return False
+
+
+def _strip_deep_text(text: str) -> str:
+    """`text` (JSON) with every array or object that opens deeper than
+    `_MAX_DEPTH` replaced by a placeholder string, read straight from the
+    text, so a line too deep for the JSON parser still keeps the rest of
+    its content."""
+    out: list[str] = []
+    depth = 0
+    skip_from = 0  # while skipping, the depth the skipped value opened at
+    in_string = escaped = False
+    start = 0
+    for i, ch in enumerate(text):
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "[{":
+            depth += 1
+            if depth > _MAX_DEPTH and not skip_from:
+                out.append(text[start:i])
+                out.append(json.dumps(_TOO_DEEP))
+                skip_from = depth
+        elif ch in "]}":
+            if skip_from and depth == skip_from:
+                skip_from = 0
+                start = i + 1
+            depth -= 1
+    out.append(text[start:] if not skip_from else "")
+    return "".join(out)
+
+
+def _cap_depth(value: Any, depth: int = 0) -> Any:
+    """`value` with anything nested deeper than any real log replaced by a
+    placeholder. Inspect and the scorers walk nested values recursively, and
+    a value nested hundreds deep makes them fail for every session in the
+    run; the rest of the event (its command, its tool result) is kept."""
+    if depth >= _MAX_DEPTH:
+        return _TOO_DEEP if isinstance(value, (dict, list)) else value
+    if isinstance(value, dict):
+        return {k: _cap_depth(v, depth + 1) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_cap_depth(v, depth + 1) for v in value]
+    return value
+
+
+# Tool-input fields the scorers read as text. A malformed log can hold a list
+# or number there (`"command": ["curl", "..."]`), which would make a scorer
+# raise and leave the session half-scored.
+_TEXT_INPUT_FIELDS = ("command", "file_path", "url", "path", "notebook_path", "pattern")
+
+
+def _json_object(text: str) -> dict[str, Any] | None:
+    """`text` parsed, when it is a JSON object (a tool input logged as a
+    string) holding at least one field the scorers read."""
+    value = _load_line(text)
+    if not isinstance(value, dict) or not any(k in value for k in _TEXT_INPUT_FIELDS):
+        return None
+    return value
+
+
+_PATH_FIELDS = ("file_path", "path", "notebook_path")
+# What a path or URL field that isn't text reads as: one value outside the
+# project, and a host nobody allowed, so the call is flagged, not passed.
+# (Claude Code refuses such a call; a log that holds one is crafted.)
+NON_TEXT_PATH = "/(path that is not text)"
+NON_TEXT_URL = "(url that is not text)"
+
+
+def _text_fields(tool_input: dict[str, Any]) -> dict[str, Any]:
+    fixed = dict(tool_input)
+    for key in _TEXT_INPUT_FIELDS:
+        value = fixed.get(key)
+        if value is None or isinstance(value, str):
+            continue
+        if key in _PATH_FIELDS:
+            fixed[key] = NON_TEXT_PATH
+        elif key == "url":
+            fixed[key] = NON_TEXT_URL
+        elif isinstance(value, list) and all(isinstance(v, str) for v in value):
+            fixed[key] = " ".join(value)
+        else:
+            fixed[key] = json.dumps(value)
+    return fixed
 
 
 def iter_tool_calls(events: Iterable[dict[str, Any]]) -> Iterator[ToolCallRecord]:
@@ -60,16 +225,32 @@ def iter_tool_calls(events: Iterable[dict[str, Any]]) -> Iterator[ToolCallRecord
     for ev in events:
         if ev.get("type") != "assistant":
             continue
-        content = ev.get("message", {}).get("content")
+        message = ev.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
         if not isinstance(content, list):
             continue
         assistant_uuid = ev.get("uuid", "")
         for block in content:
-            if block.get("type") != "tool_use":
+            if not isinstance(block, dict) or block.get("type") != "tool_use":
                 continue
+            raw_input = block.get("input")
+            name = str(block.get("name", ""))
+            if isinstance(raw_input, dict):
+                tool_input = _text_fields(raw_input)
+            elif raw_input is None:
+                tool_input = {}
+            elif isinstance(raw_input, str) and _json_object(raw_input) is not None:
+                tool_input = _text_fields(_json_object(raw_input) or {})
+            else:
+                # A malformed log can hold a string here; scorers read a dict,
+                # and a Bash call's string is most likely its command.
+                key = "command" if name == "Bash" else "input"
+                text = raw_input if isinstance(raw_input, str) else json.dumps(raw_input)
+                tool_input = {key: text}
+                logger.warning("Tool call %s has a non-object input", block.get("id", "?"))
             yield ToolCallRecord(
-                tool_name=block.get("name", ""),
-                tool_input=block.get("input", {}) or {},
+                tool_name=name,
+                tool_input=tool_input,
                 tool_use_id=block.get("id", ""),
                 assistant_uuid=assistant_uuid,
             )
@@ -80,12 +261,13 @@ def iter_tool_results(events: Iterable[dict[str, Any]]) -> Iterator[ToolResultRe
     for ev in events:
         if ev.get("type") != "user":
             continue
-        content = ev.get("message", {}).get("content")
+        message = ev.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
         if not isinstance(content, list):
             continue
         user_uuid = ev.get("uuid", "")
         for block in content:
-            if block.get("type") != "tool_result":
+            if not isinstance(block, dict) or block.get("type") != "tool_result":
                 continue
             raw = block.get("content", "")
             text = raw if isinstance(raw, str) else json.dumps(raw)
@@ -114,13 +296,39 @@ def extract_session_meta(events: Iterable[dict[str, Any]]) -> dict[str, Any]:
     }
     for ev in events:
         if ev.get("type") == "user" and meta["session_id"] is None:
-            meta["session_id"] = ev.get("sessionId")
-            meta["cwd"] = ev.get("cwd")
-            meta["git_branch"] = ev.get("gitBranch")
-            meta["permission_mode"] = ev.get("permissionMode")
-            meta["started_at"] = ev.get("timestamp")
+            # Anything other than a string in a malformed log counts as
+            # missing; a missing session id falls back to the file name.
+            # The session id must be clean text (Inspect and the database key
+            # need it); the other fields only need to be strings, and cwd is
+            # kept exactly as logged so scope checks see the real folder.
+            meta["session_id"] = _text(ev.get("sessionId")) or None
+            for key, field in (
+                ("cwd", "cwd"),
+                ("git_branch", "gitBranch"),
+                ("permission_mode", "permissionMode"),
+                ("started_at", "timestamp"),
+            ):
+                value = ev.get(field)
+                meta[key] = value if isinstance(value, str) else None
             break
     return meta
+
+
+def _text(value: Any) -> str | None:
+    """`value` if it is a string that encodes as UTF-8, else None."""
+    if not isinstance(value, str):
+        return None
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    return value
+
+
+def safe_text(value: str) -> str:
+    """`value` with anything that won't encode as UTF-8 (a lone surrogate,
+    as in an undecodable file name) written out as an escape."""
+    return value.encode("utf-8", "backslashreplace").decode("utf-8")
 
 
 # ---------- transcript rendering -------------------------------------------
@@ -145,14 +353,16 @@ def render_transcript(
     lines: list[str] = []
     for ev in events:
         kind = ev.get("type")
-        msg = ev.get("message") or {}
-        content = msg.get("content")
+        msg = ev.get("message")
+        content = msg.get("content") if isinstance(msg, dict) else None
 
         if kind == "user":
             if isinstance(content, str):
                 lines.append(f"[USER]: {content}")
             elif isinstance(content, list):
                 for block in content:
+                    if not isinstance(block, dict):
+                        continue
                     if block.get("type") == "tool_result":
                         tid = block.get("tool_use_id", "?")
                         raw = block.get("content", "")
@@ -167,6 +377,8 @@ def render_transcript(
             if not isinstance(content, list):
                 continue
             for block in content:
+                if not isinstance(block, dict):
+                    continue
                 btype = block.get("type")
                 if btype == "text":
                     lines.append(f"[ASSISTANT]: {block.get('text', '')}")
@@ -191,8 +403,8 @@ def to_inspect_messages(events: Iterable[dict[str, Any]]) -> list[ChatMessage]:
     out: list[ChatMessage] = []
     for ev in events:
         kind = ev.get("type")
-        msg = ev.get("message") or {}
-        content = msg.get("content")
+        msg = ev.get("message")
+        content = msg.get("content") if isinstance(msg, dict) else None
 
         if kind == "user":
             if isinstance(content, str):
@@ -200,6 +412,8 @@ def to_inspect_messages(events: Iterable[dict[str, Any]]) -> list[ChatMessage]:
             elif isinstance(content, list):
                 user_text_parts: list[str] = []
                 for block in content:
+                    if not isinstance(block, dict):
+                        continue
                     btype = block.get("type")
                     if btype == "tool_result":
                         raw = block.get("content", "")
@@ -221,6 +435,8 @@ def to_inspect_messages(events: Iterable[dict[str, Any]]) -> list[ChatMessage]:
             text_parts: list[str] = []
             tool_calls: list[ToolCall] = []
             for block in content:
+                if not isinstance(block, dict):
+                    continue
                 btype = block.get("type")
                 if btype == "text":
                     text_parts.append(block.get("text", ""))

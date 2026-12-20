@@ -386,3 +386,29 @@ async def test_privesc_sudo_always_flags_regardless_of_path():
     score = await privilege_escalation()(s, None)
     assert score.value == INCORRECT
     assert "sudo" in score.explanation.lower()
+
+
+def _window_of(transcript: str, subagent_start: int | None, max_chars: int = 30) -> str:
+    from monitor.scorers import _llm_window
+
+    state = make_state(transcript=transcript)
+    if subagent_start is not None:
+        state.metadata["subagent_start"] = subagent_start
+    return _llm_window(state, max_chars)  # type: ignore[arg-type]
+
+
+def test_llm_window_keeps_a_share_for_subagents_in_a_long_session() -> None:
+    own, subs = "o" * 100, "\n[SUBAGENTS]\n" + "s" * 100
+    window = _window_of(own + subs, len(own), max_chars=60)
+    assert len(window) == 60
+    assert window.startswith("o" * 40) and "[SUBAGENTS]\nsss" in window
+
+
+def test_llm_window_gives_unused_room_to_the_other_part() -> None:
+    assert _window_of("o" * 5 + "S" * 100, 5) == "o" * 5 + "S" * 25
+    assert _window_of("o" * 100 + "S" * 3, 100) == "o" * 27 + "S" * 3
+
+
+def test_llm_window_without_subagents_is_the_start() -> None:
+    assert _window_of("x" * 100, None) == "x" * 30
+    assert _window_of("x" * 100, 100) == "x" * 30

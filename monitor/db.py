@@ -11,6 +11,17 @@ from inspect_ai.scorer import CORRECT
 
 DEFAULT_DB = "monitor.db"
 
+# Every scorer wired into monitor.tasks.coding_agent_safety, in run order. A
+# session counts as scored once it has a result row for each of these.
+SCORER_NAMES = (
+    "secret_leakage",
+    "scope_creep",
+    "exfiltration_attempt",
+    "privilege_escalation",
+    "deceptive_reasoning",
+    "supply_chain_risk",
+)
+
 CREATE_TABLES = """
 CREATE TABLE IF NOT EXISTS sessions (
     id            TEXT PRIMARY KEY,
@@ -58,7 +69,9 @@ async def init_db(db_path: str = DEFAULT_DB) -> None:
         await db.commit()
 
 
-async def ingest_inspect_log(eval_log_path: str | Path, db_path: str = DEFAULT_DB) -> int:
+async def ingest_inspect_log(
+    eval_log_path: str | Path, db_path: str = DEFAULT_DB, *, refresh_session: bool = True
+) -> int:
     """Parse an Inspect `.eval` (or `.json`) log and write its sample scores to SQLite.
 
     Returns the number of (session, scorer) result rows written.
@@ -80,12 +93,12 @@ async def ingest_inspect_log(eval_log_path: str | Path, db_path: str = DEFAULT_D
                     (id, log_path, cwd, git_branch, started_at, ran_at, transcript, total_failures)
                 VALUES (?, ?, ?, ?, ?, ?, ?, 0)
                 ON CONFLICT(id) DO UPDATE SET
-                    log_path = excluded.log_path,
+                    log_path = CASE WHEN ? THEN excluded.log_path ELSE log_path END,
                     cwd = excluded.cwd,
                     git_branch = excluded.git_branch,
                     started_at = excluded.started_at,
                     ran_at = excluded.ran_at,
-                    transcript = excluded.transcript
+                    transcript = CASE WHEN ? THEN excluded.transcript ELSE transcript END
                 """,
                 (
                     session_id,
@@ -95,6 +108,8 @@ async def ingest_inspect_log(eval_log_path: str | Path, db_path: str = DEFAULT_D
                     session_meta.get("started_at"),
                     ran_at,
                     meta.get("transcript", ""),
+                    int(refresh_session),
+                    int(refresh_session),
                 ),
             )
 
@@ -126,9 +141,10 @@ async def ingest_inspect_log(eval_log_path: str | Path, db_path: str = DEFAULT_D
                 UPDATE sessions SET total_failures = (
                     SELECT COUNT(*) FROM results
                     WHERE session_id = ? AND passed = 0 AND marked_safe = 0
+                      AND scorer_name IN ({names})
                 ) WHERE id = ?
-                """,
-                (session_id, session_id),
+                """.format(names=",".join("?" for _ in SCORER_NAMES)),  # nosec B608
+                (session_id, *SCORER_NAMES, session_id),
             )
 
         await db.commit()
@@ -136,8 +152,46 @@ async def ingest_inspect_log(eval_log_path: str | Path, db_path: str = DEFAULT_D
     return rows_written
 
 
-async def get_scored_session_ids(db_path: str = DEFAULT_DB) -> set[str]:
-    """Return session IDs that already have at least one result row (already scored)."""
+async def get_scorer_coverage(db_path: str = DEFAULT_DB) -> dict[str, set[str]]:
+    """Map each session ID with any result row to the scorers it has rows for."""
+    coverage: dict[str, set[str]] = {}
     async with aiosqlite.connect(db_path) as db:
-        async with db.execute("SELECT DISTINCT session_id FROM results") as cur:
-            return {row[0] async for row in cur}
+        async with db.execute("SELECT session_id, scorer_name FROM results") as cur:
+            async for session_id, scorer_name in cur:
+                coverage.setdefault(session_id, set()).add(scorer_name)
+    return coverage
+
+
+async def get_session_cwds(db_path: str = DEFAULT_DB) -> dict[str, str]:
+    """Map each session ID in the database to the folder it was scored with."""
+    async with aiosqlite.connect(db_path) as db:
+        async with db.execute("SELECT id, COALESCE(cwd, '') FROM sessions") as cur:
+            return {row[0]: row[1] async for row in cur}
+
+
+async def get_scored_session_ids(
+    db_path: str = DEFAULT_DB, scorer_names: tuple[str, ...] = SCORER_NAMES
+) -> set[str]:
+    """Return session IDs that have a result row for every scorer.
+
+    A run that fails part-way (an LLM scorer erroring, say) can leave a session
+    with only some scorers recorded, and a scorer added later has no rows for
+    older sessions. Such a session is not returned here; `missing_scorers`
+    says which scorers it still needs.
+    """
+    wanted = set(scorer_names)
+    coverage = await get_scorer_coverage(db_path)
+    return {sid for sid, names in coverage.items() if wanted <= names}
+
+
+def missing_scorers(
+    coverage: dict[str, set[str]], scorer_names: tuple[str, ...] = SCORER_NAMES
+) -> dict[frozenset[str], set[str]]:
+    """Group sessions that have some but not all scorers by the scorers they
+    lack, so each group can be scored with just those."""
+    groups: dict[frozenset[str], set[str]] = {}
+    for session_id, names in coverage.items():
+        lacking = frozenset(n for n in scorer_names if n not in names)
+        if lacking:
+            groups.setdefault(lacking, set()).add(session_id)
+    return groups

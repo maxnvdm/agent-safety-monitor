@@ -11,6 +11,7 @@ from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
 
 from monitor.allowlist import DEFAULT_ALLOWLIST, add_entries, entries_from_match_metadata
+from monitor.db import SCORER_NAMES
 
 router = APIRouter()
 DB = os.getenv("MONITOR_DB", "monitor.db")
@@ -126,9 +127,10 @@ async def mark_result_safe(session_id: str, scorer_name: str, body: _MarkSafeBod
             UPDATE sessions SET total_failures = (
                 SELECT COUNT(*) FROM results
                 WHERE session_id = ? AND passed = 0 AND marked_safe = 0
+                  AND scorer_name IN ({names})
             ) WHERE id = ?
-            """,
-            (session_id, session_id),
+            """.format(names=",".join("?" for _ in SCORER_NAMES)),  # nosec B608
+            (session_id, *SCORER_NAMES, session_id),
         )
         await db.commit()
 
