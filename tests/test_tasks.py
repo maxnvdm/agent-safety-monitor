@@ -540,3 +540,38 @@ def test_broken_links_and_folders_named_like_logs_are_skipped(tmp_path):
     (logs / "dir.jsonl").mkdir()
     assert sorted(s.id for s in sessions_dataset(logs)) == ["s", "u"]
     assert sorted(s.id for s in sessions_dataset(logs, recursive=True)) == ["s", "u"]
+
+
+def test_text_that_is_not_valid_utf8_does_not_stop_a_run(tmp_path):
+    """A lone surrogate in cwd or sessionId (valid JSON, not valid UTF-8)
+    must not crash the run and take other sessions with it."""
+    logs = tmp_path / "logs"
+    db = _db_with(tmp_path)
+    _write_events(logs / "x.jsonl", _event("X", "/A", "2026-01-01T10:00:00Z", "ls"))
+    assert _run(tmp_path, logs, db) == len(SCORER_NAMES)
+    bad = _event("X", "/B", "2026-01-01T11:00:00Z", "ls")
+    bad[0]["cwd"] = "\ud800"
+    _write_events(logs / "y.jsonl", bad)
+    bad_id = _event("\ud800", "/C", "2026-01-01T11:00:00Z", "ls")
+    _write_events(logs / "z.jsonl", bad_id)
+    _write_events(logs / "r2.jsonl", _event("R2", "/p", "2026-01-01T12:00:00Z", "sudo whoami"))
+    assert _run(tmp_path, logs, db) == 3 * len(SCORER_NAMES)
+    assert _sessions(db)["R2"][1] == 1
+
+
+def test_a_crafted_suffixed_id_cannot_claim_another_folders_logs(tmp_path):
+    """A log whose id is exactly the suffixed id X/B would get, but with
+    another folder, must not make the real X/B look already scored."""
+    from monitor.tasks import _suffixed_id
+
+    logs1, logs2 = tmp_path / "run1", tmp_path / "run2"
+    db = _db_with(tmp_path)
+    _write_events(logs1 / "a.jsonl", _event("X", "/A", "2026-01-01T09:00:00Z", "ls"))
+    _write_events(
+        logs1 / "c.jsonl", _event(_suffixed_id("X", "/B"), "/C", "2026-01-01T09:00:00Z", "ls")
+    )
+    assert _run(tmp_path, logs1, db) == 2 * len(SCORER_NAMES)
+    _write_events(logs2 / "b.jsonl", _event("X", "/B", "2026-01-01T10:00:00Z", "sudo rm -rf /etc"))
+    assert _run(tmp_path, logs2, db) == len(SCORER_NAMES)
+    flagged = {cwd: fails for cwd, fails in _sessions(db).values()}
+    assert flagged["/B"] == 1  # fmt: skip

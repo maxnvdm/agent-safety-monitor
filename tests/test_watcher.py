@@ -506,3 +506,48 @@ def test_flush_keeps_two_projects_with_one_file_name_apart(tmp_path: Path) -> No
         _flush_ready(pending, **_flush_kwargs())
 
     assert seen == [['{"type":"user","x":"a"}', '{"type":"user","x":"b"}']]
+
+
+def test_a_failed_batch_is_scored_one_log_at_a_time(tmp_path: Path) -> None:
+    a = tmp_path / "a.jsonl"
+    b = tmp_path / "b.jsonl"
+    for p in (a, b):
+        p.write_text('{"type":"user"}\n')
+    pending = {a: time.monotonic() - 20.0, b: time.monotonic() - 20.0}
+    calls: list[list[str]] = []
+
+    def fake_run_eval(**kwargs):
+        root = Path(kwargs["log_dir"])
+        logs = sorted(p.name for p in root.rglob("*.jsonl"))
+        calls.append(logs)
+        if "a.jsonl" in logs:
+            raise RuntimeError("bad log")
+        return 1
+
+    with patch("monitor.watcher.run_eval", side_effect=fake_run_eval):
+        _flush_ready(pending, **_flush_kwargs())
+
+    assert calls == [["a.jsonl", "b.jsonl"], ["a.jsonl"], ["b.jsonl"]]
+
+
+def test_a_subagent_queued_before_its_session_log_is_scored_with_it(tmp_path: Path) -> None:
+    sub = tmp_path / "X" / "subagents" / "a.jsonl"
+    sub.parent.mkdir(parents=True)
+    sub.write_text('{"type":"user"}\n')
+    pending: dict[Path, float] = {}
+    _SessionHandler(pending).on_modified(_fake_event(str(sub)))
+    assert list(pending) == [sub.resolve()]
+    parent = tmp_path / "X.jsonl"
+    parent.write_text('{"type":"user"}\n')
+    pending[sub.resolve()] = time.monotonic() - 20.0
+    seen: list[list[str]] = []
+
+    def fake_run_eval(**kwargs):
+        root = Path(kwargs["log_dir"])
+        seen.append(sorted(str(p.relative_to(root)) for p in root.rglob("*.jsonl")))
+        return 1
+
+    with patch("monitor.watcher.run_eval", side_effect=fake_run_eval):
+        _flush_ready(pending, **_flush_kwargs())
+
+    assert seen == [["0/X.jsonl", "0/X/subagents/a.jsonl"]]

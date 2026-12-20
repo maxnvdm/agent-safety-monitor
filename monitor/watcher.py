@@ -109,6 +109,9 @@ def _flush_ready(
 
     for p in ready:
         pending.pop(p, None)
+    # A subagent log queued before its session log existed belongs to the
+    # session once it does.
+    ready = list(dict.fromkeys(_session_log_for(p) for p in ready))
 
     existing = [
         p for p in ready if p.is_file() and (root is None or p.resolve().is_relative_to(root))
@@ -118,7 +121,7 @@ def _flush_ready(
 
     with tempfile.TemporaryDirectory(prefix="asm_watch_") as tmpdir:
         tmp = Path(tmpdir)
-        copied = []
+        copied: list[tuple[Path, Path]] = []
         for i, path in enumerate(existing):
             # One folder per log, so two projects' `<id>.jsonl` don't collide.
             try:
@@ -126,25 +129,33 @@ def _flush_ready(
             except OSError:
                 logger.exception("Could not copy %s; skipping it", path)
                 continue
-            copied.append(path)
+            copied.append((path, tmp / str(i)))
         if not copied:
             return
 
-        names = [p.name for p in copied]
-        logger.info("Processing %d session(s): %s", len(copied), names)
-        try:
-            rows = run_eval(
-                log_dir=str(tmp),
-                recursive=True,
-                db=db,
-                model=model,
-                allowed_hosts=allowed_hosts,
-                inspect_log_dir=inspect_log_dir,
-                verbose=False,
-            )
+        def score(folder: Path, names: list[str]) -> bool:
+            try:
+                rows = run_eval(
+                    log_dir=str(folder),
+                    recursive=True,
+                    db=db,
+                    model=model,
+                    allowed_hosts=allowed_hosts,
+                    inspect_log_dir=inspect_log_dir,
+                    verbose=False,
+                )
+            except Exception:
+                logger.exception("Eval failed for %s", names)
+                return False
             logger.info("Ingested %d result row(s)", rows)
-        except Exception:
-            logger.exception("Eval failed for %s", names)
+            return True
+
+        names = [p.name for p, _ in copied]
+        logger.info("Processing %d session(s): %s", len(copied), names)
+        if not score(tmp, names) and len(copied) > 1:
+            # One bad log must not cost the rest of the batch: score each alone.
+            for path, folder in copied:
+                score(folder, [path.name])
 
 
 def watch(

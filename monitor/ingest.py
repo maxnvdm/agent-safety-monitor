@@ -154,18 +154,33 @@ def extract_session_meta(events: Iterable[dict[str, Any]]) -> dict[str, Any]:
     }
     for ev in events:
         if ev.get("type") == "user" and meta["session_id"] is None:
-            sid = ev.get("sessionId")
-            # Sample ids and the database key are strings; anything else in
-            # a malformed log falls back to the file name.
-            meta["session_id"] = sid if isinstance(sid, str) and sid else None
-            cwd, branch = ev.get("cwd"), ev.get("gitBranch")
-            meta["cwd"] = cwd if isinstance(cwd, str) else None
-            meta["git_branch"] = branch if isinstance(branch, str) else None
-            mode, started = ev.get("permissionMode"), ev.get("timestamp")
-            meta["permission_mode"] = mode if isinstance(mode, str) else None
-            meta["started_at"] = started if isinstance(started, str) else None
+            # Sample ids, hashes and the database take text; anything else in
+            # a malformed log (a list, a lone surrogate) counts as missing,
+            # and a missing session id falls back to the file name.
+            meta["session_id"] = _text(ev.get("sessionId")) or None
+            meta["cwd"] = _text(ev.get("cwd"))
+            meta["git_branch"] = _text(ev.get("gitBranch"))
+            meta["permission_mode"] = _text(ev.get("permissionMode"))
+            meta["started_at"] = _text(ev.get("timestamp"))
             break
     return meta
+
+
+def _text(value: Any) -> str | None:
+    """`value` if it is a string that encodes as UTF-8, else None."""
+    if not isinstance(value, str):
+        return None
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    return value
+
+
+def safe_text(value: str) -> str:
+    """`value` with anything that won't encode as UTF-8 (a lone surrogate,
+    as in an undecodable file name) written out as an escape."""
+    return value.encode("utf-8", "backslashreplace").decode("utf-8")
 
 
 # ---------- transcript rendering -------------------------------------------
