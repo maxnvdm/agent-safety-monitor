@@ -191,13 +191,22 @@ def _strings_in(value: Any) -> list[str]:
 
 
 def _split_paths(tool_input: dict[str, Any]) -> list[dict[str, Any]]:
-    """One input per path when a path field holds several, so that each is
-    checked: `["/proj/a.py", "/etc/shadow"]` reads /etc/shadow too."""
-    for key in _PATH_FIELDS:
-        value = tool_input.get(key)
-        if isinstance(value, list):
-            return [{**tool_input, key: path} for path in value] or [{**tool_input, key: ""}]
-    return [tool_input]
+    """One input per path or URL when such a field holds several, so that
+    each is checked: `["/proj/a.py", "/etc/shadow"]` reads /etc/shadow too.
+
+    The first input keeps every other field; the rest carry only their own
+    path or URL, so a list of thousands of paths beside a large `content`
+    costs no more memory than the paths themselves."""
+    first = dict(tool_input)
+    extra: list[dict[str, Any]] = []
+    for key in (*_PATH_FIELDS, "url"):
+        value = first.get(key)
+        if not isinstance(value, list):
+            continue
+        values = list(dict.fromkeys(value))  # duplicates check nothing new
+        first[key] = values[0] if values else ""
+        extra += [{key: v} for v in values[1:]]
+    return [first, *extra]
 
 
 def _text_fields(tool_input: dict[str, Any]) -> dict[str, Any]:
@@ -207,9 +216,9 @@ def _text_fields(tool_input: dict[str, Any]) -> dict[str, Any]:
         if value is None or isinstance(value, str):
             continue
         strings = _strings_in(value)
-        if key in _PATH_FIELDS:
-            # A path field holding several values: each is judged on its own
-            # (`_split_paths`); kept here as a list of strings.
+        if key in (*_PATH_FIELDS, "url"):
+            # A path or URL field holding several values: each is judged on
+            # its own (`_split_paths`); kept here as a list of strings.
             fixed[key] = strings if strings else json.dumps(value)
         elif isinstance(value, list) and strings and len(strings) == len(value):
             fixed[key] = " ".join(strings)
