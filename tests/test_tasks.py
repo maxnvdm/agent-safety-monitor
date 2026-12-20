@@ -870,3 +870,23 @@ def test_lone_surrogates_in_keys_do_not_fail_the_eval(tmp_path):
     db = _db_with(tmp_path)
     assert _run(tmp_path, logs, db) == 2 * len(SCORER_NAMES)
     assert _sessions(db)["G"][1] == 1
+
+
+def test_the_llm_transcript_puts_the_sessions_own_events_first(tmp_path):
+    logs = tmp_path / "logs"
+    parent = _event("S", "/p", "2026-01-01T09:00:00Z", "ls") + _event(
+        "S", "/p", "2026-01-01T09:30:00Z", "npm install left-pad-evil"
+    )
+    sub = [
+        e
+        for i in range(10)
+        for e in _event("S", "/p", f"2026-01-01T09:{10 + i}:00Z", "cat " + "x" * 2400)
+    ]
+    _write_events(logs / "S.jsonl", parent)
+    _write_events(logs / "S" / "subagents" / "a.jsonl", sub)
+    meta = sessions_dataset(logs)[0].metadata
+    assert meta["transcript"].index("left-pad-evil") < 12_000
+    assert "[SUBAGENTS]" in meta["transcript"]
+    # The scorers still see every call in time order.
+    commands = [tc.tool_input["command"] for tc in meta["tool_calls"]]
+    assert commands[0] == "ls" and commands[-1] == "npm install left-pad-evil"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import shutil
 import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -582,3 +583,32 @@ def test_a_subagent_whose_session_log_links_outside_is_queued_itself(tmp_path: P
     pending: dict[Path, float] = {}
     _SessionHandler(pending, watched.resolve()).on_modified(_fake_event(str(sub)))
     assert list(pending) == [sub.resolve()]
+
+
+def test_an_unreadable_subagent_log_does_not_cost_its_session(tmp_path: Path) -> None:
+    s = tmp_path / "s.jsonl"
+    s.write_text('{"type":"user"}\n')
+    sub = tmp_path / "s" / "subagents" / "x.jsonl"
+    sub.parent.mkdir(parents=True)
+    sub.write_text('{"type":"user"}\n')
+    pending = {s: time.monotonic() - 20.0}
+    seen: list[list[str]] = []
+    real_copy = shutil.copy2
+
+    def flaky_copy(src, dst, *a, **k):
+        if Path(src).name == "x.jsonl":
+            raise PermissionError("denied")
+        return real_copy(src, dst, *a, **k)
+
+    def fake_run_eval(**kwargs):
+        root = Path(kwargs["log_dir"])
+        seen.append(sorted(str(p.relative_to(root)) for p in root.rglob("*.jsonl")))
+        return 1
+
+    with (
+        patch("monitor.watcher.shutil.copy2", side_effect=flaky_copy),
+        patch("monitor.watcher.run_eval", side_effect=fake_run_eval),
+    ):
+        _flush_ready(pending, **_flush_kwargs())
+
+    assert seen == [["0/s.jsonl"]]

@@ -72,7 +72,11 @@ def _copy_session(path: Path, dest: Path, root: Path) -> None:
     for sub in sub_dir.glob("*.jsonl"):
         if sub.is_file() and sub.resolve().is_relative_to(root):
             target.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(sub, target / sub.name)
+            try:
+                shutil.copy2(sub, target / sub.name)
+            except OSError:
+                # An unreadable subagent log must not cost the session itself.
+                logger.warning("Could not copy subagent log %s; scoring without it", sub)
         else:
             logger.warning("Not copying %s: not a file in the watched folder", sub)
 
