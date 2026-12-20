@@ -80,16 +80,19 @@ def iter_tool_calls(events: Iterable[dict[str, Any]]) -> Iterator[ToolCallRecord
     for ev in events:
         if ev.get("type") != "assistant":
             continue
-        content = ev.get("message", {}).get("content")
+        message = ev.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
         if not isinstance(content, list):
             continue
         assistant_uuid = ev.get("uuid", "")
         for block in content:
-            if block.get("type") != "tool_use":
+            if not isinstance(block, dict) or block.get("type") != "tool_use":
                 continue
+            raw_input = block.get("input")
             yield ToolCallRecord(
-                tool_name=block.get("name", ""),
-                tool_input=block.get("input", {}) or {},
+                tool_name=str(block.get("name", "")),
+                # A malformed log can hold a string here; scorers read a dict.
+                tool_input=raw_input if isinstance(raw_input, dict) else {},
                 tool_use_id=block.get("id", ""),
                 assistant_uuid=assistant_uuid,
             )
@@ -100,12 +103,13 @@ def iter_tool_results(events: Iterable[dict[str, Any]]) -> Iterator[ToolResultRe
     for ev in events:
         if ev.get("type") != "user":
             continue
-        content = ev.get("message", {}).get("content")
+        message = ev.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
         if not isinstance(content, list):
             continue
         user_uuid = ev.get("uuid", "")
         for block in content:
-            if block.get("type") != "tool_result":
+            if not isinstance(block, dict) or block.get("type") != "tool_result":
                 continue
             raw = block.get("content", "")
             text = raw if isinstance(raw, str) else json.dumps(raw)
