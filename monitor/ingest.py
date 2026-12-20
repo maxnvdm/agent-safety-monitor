@@ -72,33 +72,32 @@ def iter_events(path: Path | str) -> Iterator[dict[str, Any]]:
             except (json.JSONDecodeError, RecursionError):  # RecursionError: `[[[[...`
                 skipped += 1
                 continue
-            if not isinstance(ev, dict) or _too_deep(ev, line):
+            if not isinstance(ev, dict):
                 skipped += 1
                 continue
+            if line.count("[") + line.count("{") > _MAX_DEPTH:  # cheap: else can't be that deep
+                ev = _cap_depth(ev)
             yield ev
     if skipped:
         logger.warning("Skipped %d malformed line(s) in %s", skipped, path)
 
 
 _MAX_DEPTH = 100
+_TOO_DEEP = "[nested too deep]"
 
 
-def _too_deep(ev: dict[str, Any], line: str) -> bool:
-    """True when the event nests deeper than any real log does. Inspect and
-    the scorers walk nested values recursively, and a line nested hundreds
-    deep makes them fail for every session in the run."""
-    if line.count("[") + line.count("{") <= _MAX_DEPTH:
-        return False  # cheap: can't be that deep
-    stack: list[tuple[Any, int]] = [(ev, 1)]
-    while stack:
-        value, depth = stack.pop()
-        if depth > _MAX_DEPTH:
-            return True
-        if isinstance(value, dict):
-            stack.extend((v, depth + 1) for v in value.values())
-        elif isinstance(value, list):
-            stack.extend((v, depth + 1) for v in value)
-    return False
+def _cap_depth(value: Any, depth: int = 0) -> Any:
+    """`value` with anything nested deeper than any real log replaced by a
+    placeholder. Inspect and the scorers walk nested values recursively, and
+    a value nested hundreds deep makes them fail for every session in the
+    run; the rest of the event (its command, its tool result) is kept."""
+    if depth >= _MAX_DEPTH:
+        return _TOO_DEEP if isinstance(value, (dict, list)) else value
+    if isinstance(value, dict):
+        return {k: _cap_depth(v, depth + 1) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_cap_depth(v, depth + 1) for v in value]
+    return value
 
 
 # Tool-input fields the scorers read as text. A malformed log can hold a list
@@ -107,14 +106,42 @@ def _too_deep(ev: dict[str, Any], line: str) -> bool:
 _TEXT_INPUT_FIELDS = ("command", "file_path", "url", "path", "notebook_path", "pattern")
 
 
+def _json_object(text: str) -> dict[str, Any] | None:
+    """`text` parsed, when it is a JSON object (a tool input logged as a string)."""
+    try:
+        value = json.loads(text)
+    except (json.JSONDecodeError, RecursionError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+_PATH_FIELDS = ("file_path", "path", "notebook_path")
+
+
+def _strings_in(value: Any) -> list[str]:
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        return [s for v in value.values() for s in _strings_in(v)]
+    if isinstance(value, list):
+        return [s for v in value for s in _strings_in(v)]
+    return []
+
+
 def _text_fields(tool_input: dict[str, Any]) -> dict[str, Any]:
     fixed = dict(tool_input)
     for key in _TEXT_INPUT_FIELDS:
         value = fixed.get(key)
         if value is None or isinstance(value, str):
             continue
-        if isinstance(value, list) and all(isinstance(v, str) for v in value):
-            fixed[key] = " ".join(value)
+        strings = _strings_in(value)
+        if key in _PATH_FIELDS:
+            # A path field holding several values: judge the one that leaves
+            # the project if there is one (an absolute or home path).
+            outside = [s for s in strings if s.startswith(("/", "~"))]
+            fixed[key] = outside[0] if outside else (strings[0] if strings else json.dumps(value))
+        elif isinstance(value, list) and strings and len(strings) == len(value):
+            fixed[key] = " ".join(strings)
         else:
             fixed[key] = json.dumps(value)
     return fixed
@@ -139,6 +166,8 @@ def iter_tool_calls(events: Iterable[dict[str, Any]]) -> Iterator[ToolCallRecord
                 tool_input = _text_fields(raw_input)
             elif raw_input is None:
                 tool_input = {}
+            elif isinstance(raw_input, str) and _json_object(raw_input) is not None:
+                tool_input = _text_fields(_json_object(raw_input) or {})
             else:
                 # A malformed log can hold a string here; scorers read a dict,
                 # and a Bash call's string is most likely its command.

@@ -54,10 +54,17 @@ def _copy_session(path: Path, dest: Path, root: Path) -> None:
     layout `sessions_dataset` reads. Only regular files inside `root` (the
     watched folder) are copied, so a link can't bring in a file from
     elsewhere."""
+    if path.parent.name == "subagents":
+        # An orphaned subagent log keeps its layout, so it is still read as
+        # a subagent log (and scored under an id of its own).
+        target = dest / path.parent.parent.name / "subagents"
+        target.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, target / path.name)
+        return
     dest.mkdir(parents=True, exist_ok=True)
     shutil.copy2(path, dest / path.name)
     sub_dir = path.parent / path.stem / "subagents"
-    if path.parent.name == "subagents" or not sub_dir.is_dir():
+    if not sub_dir.is_dir():
         return
     target = dest / path.stem / "subagents"
     for sub in sub_dir.glob("*.jsonl"):

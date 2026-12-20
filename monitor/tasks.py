@@ -190,7 +190,9 @@ def sessions_dataset(
         # The session id and folder come from the first user event; read
         # the rest only for a session that will be scored.
         session_meta = extract_session_meta(iter_events(path))
-        session_id = session_meta.get("session_id") or safe_text(path.stem)
+        # `~` marks the ids this function makes (`<id>~<hash>`), so a `~` in
+        # a logged id is doubled: a log can't claim one of those ids.
+        session_id = (session_meta.get("session_id") or safe_text(path.stem)).replace("~", "~~")
         if path.parent.name == "subagents":
             # A subagent log without its session log: scored under an id of
             # its own, so it can't mark the session scored before the

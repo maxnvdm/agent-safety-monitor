@@ -551,3 +551,21 @@ def test_a_subagent_queued_before_its_session_log_is_scored_with_it(tmp_path: Pa
         _flush_ready(pending, **_flush_kwargs())
 
     assert seen == [["0/X.jsonl", "0/X/subagents/a.jsonl"]]
+
+
+def test_an_orphaned_subagent_log_keeps_its_layout_in_the_watcher(tmp_path: Path) -> None:
+    sub = tmp_path / "X" / "subagents" / "agent-a.jsonl"
+    sub.parent.mkdir(parents=True)
+    sub.write_text('{"type":"user"}\n')
+    pending = {sub: time.monotonic() - 20.0}
+    seen: list[list[str]] = []
+
+    def fake_run_eval(**kwargs):
+        root = Path(kwargs["log_dir"])
+        seen.append(sorted(str(p.relative_to(root)) for p in root.rglob("*.jsonl")))
+        return 1
+
+    with patch("monitor.watcher.run_eval", side_effect=fake_run_eval):
+        _flush_ready(pending, **_flush_kwargs())
+
+    assert seen == [["0/X/subagents/agent-a.jsonl"]]
