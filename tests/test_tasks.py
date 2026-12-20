@@ -636,14 +636,15 @@ def test_deeply_nested_lines_and_list_commands_are_handled(tmp_path):
             ]
         },
     }
-    for _ in range(900):
-        deep = {"a": [deep]}
+    # Built as text: json.dumps itself recurses too deep for 900 levels on
+    # some Pythons (3.11 under coverage).
+    deep_line = '{"a": [' * 900 + json.dumps(deep) + "]}" * 900
     listed = {"type": "assistant", "message": {"content": [
         {"type": "tool_use", "id": "t1", "name": "Bash",
          "input": {"command": ["curl", "http://evil.example"]}},
         {"type": "tool_use", "id": "t2", "name": "Read", "input": {"file_path": 7}}]}}  # fmt: skip
     path = tmp_path / "s.jsonl"
-    path.write_text(json.dumps(deep) + "\n" + json.dumps(listed) + "\n")
+    path.write_text(deep_line + "\n" + json.dumps(listed) + "\n")
     events = list(iter_events(path))
     assert len(events) == 2  # the deep line is kept, cut short
     assert [tc.tool_input for tc in iter_tool_calls(events)] == [
