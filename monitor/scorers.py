@@ -1038,11 +1038,12 @@ def _insteadof_destinations(command: str) -> list[str]:
         window_start = max(0, end - 2052)
         word_start = max(command.rfind(c, window_start, end) for c in (" ", "\t", "\n")) + 1
         start = max(word_start, window_start)
+        if word_start <= window_start < end - 2051:
+            found.append(_UNREADABLE_DEST)  # the word starts before the window
+            continue
         u = _URL_KEY_RE.search(command, start, end)
         if u:
             found.append(command[u.end() : end].strip("'\""))
-        elif word_start <= window_start < end - 2051:
-            found.append(_UNREADABLE_DEST)  # a word longer than the window
     return found
 
 
@@ -2212,8 +2213,7 @@ def _permission_changes(tc: ToolCallRecord) -> list[tuple[str, str]]:
         # Too large to read in full: one that names the agent's config, with
         # quotes taken out (`.c''laude`), counts.
         text = " ".join(_strings([tc.tool_input.get(k) for k in _READ_FIELDS]))
-        text = text.replace("'", "").replace('"', "").replace("\\", "")
-        if _NAMES_AGENT_CONFIG_RE.search(text):
+        if _names_agent_config(text):
             return [("(too large to read)", f"{tc.tool_name} naming the agent's config")]
         return []
     if tc.tool_name in ("Write", "Edit", "MultiEdit"):
@@ -2343,19 +2343,27 @@ def _strings(value: Any, depth: int = 0) -> list[str]:
 
 
 def _named_patch(command: str, patches: dict[str, str]) -> str | None:
-    """The target of a written patch file named anywhere in `command`. Each
-    name ends in `.diff` or `.patch`, so only the text ending at each of
-    those is looked up, once per name length: linear in the command."""
-    lengths = sorted({len(n) for n in patches})
-    for m in re.finditer(r"\.(?:diff|patch)", command):
-        e = m.end()
-        for n in lengths:
-            if n > e:
-                break
-            target = patches.get(command[e - n : e])
-            if target:
-                return target
+    """The target of a written patch file that a patch command applies. A
+    word that is a written patch's name gives its target; otherwise, once a
+    patch at the agent's config was written, any `.diff`/`.patch` file the
+    command names counts (a name can be glued to an option, quoted with
+    spaces or built in braces). Linear in the command."""
+    for word in re.findall(r"[^\s'\"<>|;&()=/{},]+", command):
+        if word in patches:
+            return patches[word]
+    if re.search(r"\.(?:diff|patch)\b", command):
+        return next(reversed(patches.values()))
     return None
+
+
+def _names_agent_config(text: str) -> bool:
+    """Whether text names the agent's config once quoting is taken out: a
+    backslash read both as an escape (`.c\\laude`) and as a Windows path
+    separator (`C:\\Users\\me\\.claude\\settings.json`)."""
+    text = text.replace("'", "").replace('"', "")
+    return any(
+        _NAMES_AGENT_CONFIG_RE.search(t) for t in (text.replace("\\", ""), text.replace("\\", "/"))
+    )
 
 
 _NAMES_AGENT_CONFIG_RE = re.compile(
@@ -2366,9 +2374,7 @@ _NAMES_AGENT_CONFIG_RE = re.compile(
 def _bash_permission_changes(command: str, depth: int = 0) -> list[tuple[str, str]]:
     found: list[tuple[str, str]] = []
     cwd = ""
-    if len(command) > _TOKEN_LIMIT and _NAMES_AGENT_CONFIG_RE.search(
-        command.replace("'", "").replace('"', "").replace("\\", "")
-    ):
+    if len(command) > _TOKEN_LIMIT and _names_agent_config(command):
         # Too long to tokenize in full: one that names the agent's config
         # counts, so padding can't hide a write past the limit.
         found.append(("(command too long to read)", "Bash command naming the agent's config"))
@@ -2476,7 +2482,7 @@ def permission_change() -> Any:
                 elif tc.tool_name == "Bash" and patches:
                     command = str(tc.tool_input.get("command") or "")
                     if _PATCH_COMMAND_RE.search(command):
-                        target = _named_patch(command[:_PARSE_LIMIT], patches)
+                        target = _named_patch(command, patches)
                         if target:
                             found.append((target, "Bash patch"))
                 for tgt, what in found:
