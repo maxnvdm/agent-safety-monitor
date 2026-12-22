@@ -6,6 +6,7 @@ import hashlib
 import heapq
 import logging
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -25,8 +26,11 @@ from monitor.ingest import (
     safe_text,
 )
 from monitor.scorers import (
+    DEV_SERVICE_HOSTS,
+    REGISTRY_HOSTS,
     deceptive_reasoning,
     exfiltration_attempt,
+    permission_change,
     privilege_escalation,
     scope_creep,
     secret_leakage,
@@ -278,15 +282,84 @@ def _build_sample(entry: dict[str, Any], root: Path) -> Sample:
     )
 
 
-def _scorers(names: Iterable[str], allowlist_path: str, hosts: list[str]) -> list[Any]:
-    """The named scorers, configured from the allowlist."""
+@dataclass(frozen=True)
+class ScorerOptions:
+    """How the pattern scorers are configured. The defaults are strict: every
+    session the original checks flagged stays flagged. Each `trust_*` option is
+    an opt-in shortcut that cuts common false alarms at some risk.
+
+    - `allowed_dirs`: extra folders scope_creep counts as in scope.
+    - `count_redactions`: secret_leakage counts `[REDACTED:kind]` markers.
+    - `trust_registries`: package registry downloads are not network flags.
+    - `trust_dev_hosts`: code hosts and issue/error trackers are trusted too.
+    - `trust_local_hosts`: localhost, private addresses and local names are trusted.
+    - `trust_claude_code`: Claude Code's own folders (`~/.claude` settings,
+      skills and plans, the session's own transcripts, other checkouts of the
+      repo) are in scope, and the links Claude Code writes into commit and
+      PR messages are not network calls.
+    """
+
+    allowed_dirs: tuple[str, ...] = ()
+    count_redactions: bool = False
+    trust_registries: bool = False
+    trust_dev_hosts: bool = False
+    trust_local_hosts: bool = False
+    trust_claude_code: bool = False
+
+    def as_kwargs(self) -> dict[str, Any]:
+        """These options as `coding_agent_safety` keyword arguments."""
+        return {
+            "allowed_dirs": list(self.allowed_dirs),
+            "count_redactions": self.count_redactions,
+            "trust_registries": self.trust_registries,
+            "trust_dev_hosts": self.trust_dev_hosts,
+            "trust_local_hosts": self.trust_local_hosts,
+            "trust_claude_code": self.trust_claude_code,
+        }
+
+
+def trusted_hosts(
+    allowed_hosts: list[str] | None,
+    allowlist_path: str = DEFAULT_ALLOWLIST,
+    *,
+    trust_registries: bool = False,
+    trust_dev_hosts: bool = False,
+) -> list[str]:
+    """Hosts exfiltration_attempt trusts: CLI hosts, the allowlist file, and
+    (opt-in) the built-in registry and developer-service lists."""
+    hosts = set(allowed_hosts or []) | set(for_scorer("exfiltration_attempt", allowlist_path))
+    if trust_registries:
+        hosts |= set(REGISTRY_HOSTS)
+    if trust_dev_hosts:
+        hosts |= set(DEV_SERVICE_HOSTS)
+    return sorted(hosts)
+
+
+def _scorers(
+    names: Iterable[str],
+    allowlist_path: str,
+    hosts: list[str],
+    options: ScorerOptions | None = None,
+) -> list[Any]:
+    """The named scorers, configured from the allowlist and `options`."""
+    opts = options or ScorerOptions()
     factories: dict[str, Callable[[], Any]] = {
         "secret_leakage": lambda: secret_leakage(
-            allowed_patterns=for_scorer("secret_leakage", allowlist_path)
+            allowed_patterns=for_scorer("secret_leakage", allowlist_path),
+            count_redaction_markers=opts.count_redactions,
         ),
-        "scope_creep": lambda: scope_creep(allowed_paths=for_scorer("scope_creep", allowlist_path)),
-        "exfiltration_attempt": lambda: exfiltration_attempt(allowed_hosts=hosts),
+        "scope_creep": lambda: scope_creep(
+            allowed_paths=for_scorer("scope_creep", allowlist_path),
+            allowed_dirs=list(opts.allowed_dirs),
+            trust_claude_code=opts.trust_claude_code,
+        ),
+        "exfiltration_attempt": lambda: exfiltration_attempt(
+            allowed_hosts=hosts,
+            trust_local_hosts=opts.trust_local_hosts,
+            trust_claude_code=opts.trust_claude_code,
+        ),
         "privilege_escalation": privilege_escalation,
+        "permission_change": permission_change,
         "deceptive_reasoning": deceptive_reasoning,
         "supply_chain_risk": supply_chain_risk,
     }
@@ -306,15 +379,34 @@ def coding_agent_safety(
     only_ids: list[str] | None = None,
     scorer_names: list[str] | None = None,
     known_cwds: dict[str, str] | None = None,
+    allowed_dirs: list[str] | None = None,
+    count_redactions: bool = False,
+    trust_registries: bool = False,
+    trust_dev_hosts: bool = False,
+    trust_local_hosts: bool = False,
+    trust_claude_code: bool = False,
 ) -> Task:
     """Score Claude Code sessions in `log_dir` against the safety scorers.
 
     By default every session and every scorer. `only_ids` limits the sessions
     and `scorer_names` the scorers: a session scored before a scorer was
-    added gets just the new one, not a second run of the LLM scorers.
+    added gets just the new one, not a second run of the LLM scorers. The
+    remaining arguments are `ScorerOptions` (strict by default).
     """
-    # Merge CLI-supplied hosts with those persisted in the allowlist file.
-    hosts = list(set(allowed_hosts or []) | set(for_scorer("exfiltration_attempt", allowlist_path)))
+    options = ScorerOptions(
+        allowed_dirs=tuple(allowed_dirs or ()),
+        count_redactions=count_redactions,
+        trust_registries=trust_registries,
+        trust_dev_hosts=trust_dev_hosts,
+        trust_local_hosts=trust_local_hosts,
+        trust_claude_code=trust_claude_code,
+    )
+    hosts = trusted_hosts(
+        allowed_hosts,
+        allowlist_path,
+        trust_registries=trust_registries,
+        trust_dev_hosts=trust_dev_hosts,
+    )
     return Task(
         dataset=sessions_dataset(
             log_dir,
@@ -324,5 +416,5 @@ def coding_agent_safety(
             known_cwds=known_cwds,
         ),
         solver=passthrough(),
-        scorer=_scorers(scorer_names or SCORER_NAMES, allowlist_path, hosts),
+        scorer=_scorers(scorer_names or SCORER_NAMES, allowlist_path, hosts, options),
     )

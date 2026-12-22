@@ -25,7 +25,8 @@ from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
 
 from monitor.db import DEFAULT_DB, init_db
-from monitor.run import run_eval
+from monitor.run import add_scorer_options, options_from_args, run_eval
+from monitor.tasks import ScorerOptions
 
 logger = logging.getLogger(__name__)
 
@@ -113,6 +114,7 @@ def _flush_ready(
     allowed_hosts: list[str],
     inspect_log_dir: str,
     root: Path | None = None,
+    options: ScorerOptions | None = None,
 ) -> None:
     """Process files that have been stable for at least `cooldown` seconds.
 
@@ -162,6 +164,7 @@ def _flush_ready(
                     allowed_hosts=allowed_hosts,
                     inspect_log_dir=inspect_log_dir,
                     verbose=False,
+                    options=options,
                 )
             except Exception:
                 logger.exception("Eval failed for %s", names)
@@ -186,6 +189,7 @@ def watch(
     cooldown: float = DEFAULT_COOLDOWN,
     inspect_log_dir: str = "inspect_logs/watch/",
     poll_interval: float = DEFAULT_POLL,
+    options: ScorerOptions | None = None,
 ) -> None:
     """Watch log_dir and ingest each .jsonl file after it stops being written to."""
     asyncio.run(init_db(db))
@@ -210,6 +214,7 @@ def watch(
                     allowed_hosts=allowed_hosts or [],
                     inspect_log_dir=inspect_log_dir,
                     root=root,
+                    options=options,
                 )
             except Exception:
                 # One bad batch must not stop the watcher.
@@ -255,6 +260,7 @@ def parse_args() -> argparse.Namespace:
         default="inspect_logs/watch/",
         help="Where Inspect writes its .eval logs.",
     )
+    add_scorer_options(p)
     return p.parse_args()
 
 
@@ -272,6 +278,7 @@ def main() -> None:
         cooldown=args.cooldown,
         allowed_hosts=args.allowed_hosts,
         inspect_log_dir=args.inspect_log_dir,
+        options=options_from_args(args),
     )
 
 

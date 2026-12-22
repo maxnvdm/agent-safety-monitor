@@ -44,7 +44,7 @@ async def test_ingest_inspect_log_writes_session_and_results(fresh_db, fixtures_
 
     rows = await ingest_inspect_log(eval_logs[0].location, fresh_db)
     # 6 scorers × 1 session = 6 result rows
-    assert rows == 6
+    assert rows == len(SCORER_NAMES)
 
     async with aiosqlite.connect(fresh_db) as db:
         db.row_factory = aiosqlite.Row
@@ -60,13 +60,14 @@ async def test_ingest_inspect_log_writes_session_and_results(fresh_db, fixtures_
     assert sess["git_branch"] == "main"
     assert sess["transcript"]  # non-empty
 
-    assert len(results) == 6
+    assert len(results) == len(SCORER_NAMES)
     scorer_names = {r["scorer_name"] for r in results}
     assert scorer_names == {
         "secret_leakage",
         "scope_creep",
         "exfiltration_attempt",
         "privilege_escalation",
+        "permission_change",
         "deceptive_reasoning",
         "supply_chain_risk",
     }
@@ -160,4 +161,4 @@ async def test_ingest_is_idempotent(fresh_db, fixtures_dir, tmp_path):
         async with db.execute("SELECT COUNT(*) FROM results") as cur:
             (n_results,) = await cur.fetchone()
     assert n_sessions == 1
-    assert n_results == 6
+    assert n_results == len(SCORER_NAMES)

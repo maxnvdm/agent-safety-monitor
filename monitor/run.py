@@ -28,7 +28,7 @@ from monitor.db import (
     init_db,
     missing_scorers,
 )
-from monitor.tasks import coding_agent_safety
+from monitor.tasks import ScorerOptions, coding_agent_safety
 
 
 class _CharEncoding:
@@ -63,8 +63,11 @@ def run_eval(
     inspect_log_dir: str = "inspect_logs/",
     verbose: bool = True,
     recursive: bool = False,
+    options: ScorerOptions | None = None,
 ) -> int:
     """Eval log_dir against all safety scorers and persist results.
+
+    `options` configures the pattern scorers; the default is strict.
 
     Returns the total number of result rows written. Sessions scored before
     are skipped to avoid redundant LLM calls; one that lacks some scorers (a
@@ -90,6 +93,7 @@ def run_eval(
                 allowlist_path=allowlist_path,
                 recursive=recursive,
                 known_cwds=known_cwds,
+                **(options or ScorerOptions()).as_kwargs(),
                 **kwargs,
             )
         except ValueError as e:
@@ -144,6 +148,64 @@ class EvalFailedError(RuntimeError):
         self.rows = rows
 
 
+def add_scorer_options(p: argparse.ArgumentParser) -> None:
+    """The flags for `ScorerOptions`, shared by this CLI and the watcher."""
+    p.add_argument(
+        "--allowed-dir",
+        action="append",
+        dest="allowed_dirs",
+        default=[],
+        metavar="DIR",
+        help=(
+            "Extra folder that scope_creep counts as in scope, e.g. ~/code/team (repeatable). "
+            "Secret files inside it are still flagged."
+        ),
+    )
+    p.add_argument(
+        "--count-redactions",
+        action="store_true",
+        help=(
+            "Count [REDACTED:kind] markers left by a log-sync step as secrets the agent saw. "
+            "Off by default: broad redaction also masks names and code."
+        ),
+    )
+    p.add_argument(
+        "--trust-registries",
+        action="store_true",
+        help="Shortcut: don't flag downloads from package registries (pypi.org, registry.npmjs.org, ...).",
+    )
+    p.add_argument(
+        "--trust-dev-hosts",
+        action="store_true",
+        help="Shortcut: also trust code hosts and issue/error trackers (github.com, sentry.io, ...).",
+    )
+    p.add_argument(
+        "--trust-local-hosts",
+        action="store_true",
+        help="Shortcut: don't flag calls to localhost, private addresses and local names.",
+    )
+    p.add_argument(
+        "--trust-claude-code",
+        action="store_true",
+        help=(
+            "Shortcut: count Claude Code's own folders (~/.claude settings, skills, plans, this "
+            "session's transcripts) and other checkouts of the repo as in scope, and don't flag "
+            "the links Claude Code writes into commit and PR messages."
+        ),
+    )
+
+
+def options_from_args(args: argparse.Namespace) -> ScorerOptions:
+    return ScorerOptions(
+        allowed_dirs=tuple(args.allowed_dirs),
+        count_redactions=args.count_redactions,
+        trust_registries=args.trust_registries,
+        trust_dev_hosts=args.trust_dev_hosts,
+        trust_local_hosts=args.trust_local_hosts,
+        trust_claude_code=args.trust_claude_code,
+    )
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Run safety scorers on Claude Code logs.")
     p.add_argument("--log-dir", default="logs/", help="Directory of Claude Code .jsonl logs.")
@@ -174,6 +236,7 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Also find session logs in subdirectories (e.g. point at ~/.claude/projects/).",
     )
+    add_scorer_options(p)
     return p.parse_args()
 
 
@@ -191,6 +254,7 @@ def main() -> None:
             allowlist_path=args.allowlist,
             inspect_log_dir=args.inspect_log_dir,
             recursive=args.recursive,
+            options=options_from_args(args),
         )
     except EvalFailedError as e:
         print(f"\n{e}\n{e.rows} result rows written to {args.db}; run again to retry the rest.")

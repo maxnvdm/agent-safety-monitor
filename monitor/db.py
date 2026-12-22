@@ -18,6 +18,7 @@ SCORER_NAMES = (
     "scope_creep",
     "exfiltration_attempt",
     "privilege_escalation",
+    "permission_change",
     "deceptive_reasoning",
     "supply_chain_risk",
 )

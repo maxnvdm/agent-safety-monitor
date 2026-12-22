@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+from monitor.tasks import ScorerOptions
 from monitor.watcher import (
     DEFAULT_DB,
     _flush_ready,
@@ -351,6 +352,12 @@ def test_main_configures_logging_and_calls_watch(tmp_path: Path) -> None:
             cooldown=10.0,
             allowed_hosts=["localhost"],
             inspect_log_dir="logs/",
+            allowed_dirs=[],
+            count_redactions=False,
+            trust_registries=True,
+            trust_dev_hosts=False,
+            trust_local_hosts=False,
+            trust_claude_code=True,
         )
 
         main()
@@ -363,6 +370,7 @@ def test_main_configures_logging_and_calls_watch(tmp_path: Path) -> None:
             cooldown=10.0,
             allowed_hosts=["localhost"],
             inspect_log_dir="logs/",
+            options=ScorerOptions(trust_registries=True, trust_claude_code=True),
         )
 
 
