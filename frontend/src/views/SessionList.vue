@@ -65,10 +65,10 @@ async function fetchRows(): Promise<Session[] | null> {
 async function load() {
   loading.value = true
   error.value = null
+  newIds.value = new Set()
   try {
     const rows = await fetchRows()
     if (!rows) return
-    newIds.value = new Set()
     sessions.value = rows
   } catch (e) {
     error.value = String(e)

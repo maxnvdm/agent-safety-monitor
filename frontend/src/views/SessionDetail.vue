@@ -32,9 +32,11 @@ async function refresh() {
     error.value = null
   } catch (e) {
     if (request !== latestRequest) return
+    // An unknown or deleted session is an answer: look again only when the database changes.
+    const missing = isAxiosError(e) && e.response?.status === 404
+    if (missing) session.value = null
     if (!session.value) error.value = String(e)
-    // An unknown id is an answer: look again only when the database changes.
-    if (isAxiosError(e) && e.response?.status === 404) return
+    if (missing) return
     throw e
   } finally {
     if (request === latestRequest) loading.value = false

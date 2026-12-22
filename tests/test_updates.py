@@ -37,6 +37,7 @@ def test_token_is_stable_without_writes(db_path):
 
 
 def test_token_changes_on_commit(db_path):
+    os.utime(db_path, (0, 0))  # older kernels can stamp two quick writes with one mtime
     before = change_token(db_path)
     _insert(db_path, "s1")
     assert change_token(db_path) != before
