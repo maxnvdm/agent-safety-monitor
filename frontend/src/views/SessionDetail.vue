@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { ref, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
-import { fetchSession, fetchResults, markResultSafe } from '../api'
+import { fetchSession, markResultSafe } from '../api'
 import type { Session, ScoreResult } from '../api/types'
+import { useLiveUpdates } from '../useLiveUpdates'
+import LiveStatus from '../components/LiveStatus.vue'
 import ScoreBar from '../components/ScoreBar.vue'
 import TranscriptViewer from '../components/TranscriptViewer.vue'
 
@@ -15,27 +17,35 @@ const loading = ref(true)
 const error = ref<string | null>(null)
 const toggling = ref<string | null>(null)
 
-onMounted(async () => {
+const { live, invalidate } = useLiveUpdates(refresh)
+let latestRequest = 0
+
+/** Swap in the latest results. With a session on screen, a failure leaves it there. */
+async function refresh() {
+  const request = ++latestRequest
   try {
-    const [s, r] = await Promise.all([fetchSession(props.id), fetchResults(props.id)])
-    session.value = s
-    results.value = r
+    const detail = await fetchSession(props.id)
+    if (request !== latestRequest) return
+    session.value = detail.session
+    results.value = detail.results
+    error.value = null
   } catch (e) {
-    error.value = String(e)
+    if (request !== latestRequest) return
+    if (!session.value) error.value = String(e)
+    throw e
   } finally {
-    loading.value = false
+    if (request === latestRequest) loading.value = false
   }
-})
+}
+
+onMounted(() => refresh().catch(invalidate))
 
 async function toggleSafe(r: ScoreResult) {
   if (toggling.value) return
   toggling.value = r.scorer_name
   try {
     await markResultSafe(props.id, r.scorer_name, !r.marked_safe)
-    r.marked_safe = !r.marked_safe
-    if (session.value) {
-      session.value.total_failures += r.marked_safe ? -1 : 1
-    }
+    await refresh().catch(invalidate)
   } finally {
     toggling.value = null
   }
@@ -59,8 +69,9 @@ const SCORER_LABELS: Record<string, string> = {
 
 <template>
   <div class="container" style="padding-top:2rem">
-    <nav style="margin-bottom:1.25rem">
+    <nav style="display:flex;align-items:center;justify-content:space-between;margin-bottom:1.25rem">
       <button @click="router.push('/')">← All sessions</button>
+      <LiveStatus :live="live" />
     </nav>
 
     <div v-if="loading" style="color:var(--text-muted)">Loading…</div>

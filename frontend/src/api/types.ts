@@ -10,12 +10,16 @@ export interface Session {
 }
 
 export interface ScoreResult {
-  session_id: string
   scorer_name: string
   passed: boolean
   explanation: string | null
   match_metadata: Record<string, unknown> | null
   marked_safe: boolean
+}
+
+export interface SessionDetail {
+  session: Session
+  results: ScoreResult[]
 }
 
 export interface SessionFilters {
