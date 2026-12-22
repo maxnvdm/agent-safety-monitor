@@ -157,7 +157,7 @@ cd frontend && pnpm dev
 
 Open `http://localhost:5173`. The dev server proxies `/api` to the FastAPI backend on port 8070. The session list has a filter bar (failures only, scorer, branch) that maps directly onto the API filters above.
 
-Both pages are live: leave one open while the watcher or a one-off run writes results, and they appear within about two seconds of being saved, with newly arrived sessions briefly highlighted. The page asks the API's `GET /updates` for a small token every two seconds while its tab is visible, and reloads its data only when the token shows the database has changed, whichever process changed it. The marker at the top right reads "Live", or "Not updating, retrying…" while the API can't be reached; the page keeps what it has and catches up by itself once the API is back.
+Both pages are live: leave one open while the watcher or a one-off run writes results, and they appear within about two seconds of being saved, with newly arrived sessions briefly highlighted. The page asks the API's `GET /updates` for a small token every two seconds while its tab is visible, and reloads its data when the token shows the database has changed, whichever process changed it, or after a failed request. The marker at the top right reads "Live", or "Not updating, retrying…" while the API can't be reached; the page keeps what it has and catches up by itself once the API is back.
 
 ## Benchmarking the LLM Scorers
 

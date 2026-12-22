@@ -8,11 +8,16 @@ reloads its data only when the token differs from the last one it saw.
 from __future__ import annotations
 
 import os
+import time
 
 from fastapi import APIRouter
 
 router = APIRouter()
 DB = os.getenv("MONITOR_DB", "monitor.db")
+
+# Longer than one step of any common filesystem's clock (2s on FAT, 1s on some
+# network mounts, a few ms on Linux disks).
+_SETTLED_SECONDS = 3
 
 
 def _file_state(path: str) -> str:
@@ -20,7 +25,8 @@ def _file_state(path: str) -> str:
         stat = os.stat(path)
     except OSError:
         return "missing"
-    return f"{stat.st_ino}-{stat.st_size}-{stat.st_mtime_ns}"
+    recent = time.time() - stat.st_mtime < _SETTLED_SECONDS
+    return f"{stat.st_ino}-{stat.st_size}-{stat.st_mtime_ns}{'-recent' if recent else ''}"
 
 
 def change_token(db_path: str) -> str:
@@ -30,6 +36,10 @@ def change_token(db_path: str) -> str:
     every lock the process holds on it, SQLite's included, so another process
     could write in the middle of this one's transaction and corrupt the
     database (https://www.sqlite.org/howtocorrupt.html, section 2.2).
+
+    Two commits within one step of the filesystem's clock can leave identical
+    metadata, so a file written moments ago is marked recent: the token changes
+    once more when it settles, and that last reload picks up the second commit.
 
     In WAL mode commits go to the `-wal` file, so its state counts too.
     """

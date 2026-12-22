@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted, onBeforeUnmount, watch, computed, nextTick } from 'vue'
+import { ref, onBeforeUnmount, watch, computed, nextTick } from 'vue'
 import { useRouter } from 'vue-router'
 import { fetchSessions } from '../api'
 import type { Session, SessionFilters } from '../api/types'
@@ -41,6 +41,7 @@ const projectOptions = computed(() => {
   return Array.from(paths).sort()
 })
 
+// Also does the first load.
 const { live, invalidate } = useLiveUpdates(refresh)
 let latestRequest = 0
 
@@ -77,8 +78,19 @@ async function load() {
   loading.value = false
 }
 
+let filterLoad: Promise<void> | null = null
+
+function onFilterChange() {
+  const run = load().finally(() => {
+    if (filterLoad === run) filterLoad = null
+  })
+  filterLoad = run
+}
+
 /** Swap in the latest rows without disturbing the page, marking the ones that just arrived. */
 async function refresh() {
+  // Let a filter load finish: replacing its request could turn its good answer into an error.
+  while (filterLoad) await filterLoad
   try {
     const rows = await fetchRows()
     if (!rows) return
@@ -89,16 +101,15 @@ async function refresh() {
     newIds.value = new Set([...newIds.value, ...arrived])
     sessions.value = rows
     error.value = null
-    loading.value = false
   } catch (e) {
     // With a list on screen, keep it: the live status says it isn't updating.
     if (loading.value) error.value = String(e)
-    loading.value = false
     throw e
+  } finally {
+    if (!filterLoad) loading.value = false
   }
 }
 
-onMounted(load)
 onBeforeUnmount(() => {
   sessionStorage.setItem(SCROLL_KEY, String(window.scrollY))
 })
@@ -115,7 +126,7 @@ watch(loading, async (isLoading) => {
   }
 })
 
-watch([failedOnly, scorerFilter, branchFilter, cwdFilter], load)
+watch([failedOnly, scorerFilter, branchFilter, cwdFilter], onFilterChange)
 
 function open(id: string) {
   router.push(`/sessions/${id}`)

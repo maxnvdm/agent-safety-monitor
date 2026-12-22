@@ -4,7 +4,7 @@ import { fetchUpdateToken } from './api'
 const POLL_MS = 2000
 
 /**
- * Call `refresh` whenever the results database changes, while the tab is visible.
+ * Call `refresh` on mount and whenever the results database changes, while the tab is visible.
  *
  * Polls a small token rather than holding a stream open: a stream would keep
  * `uvicorn --reload` from restarting, and use up one of the browser's six

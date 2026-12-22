@@ -29,6 +29,7 @@ def _insert(path, session_id):
 
 
 def test_token_is_stable_without_writes(db_path):
+    os.utime(db_path, (0, 0))  # settled, so the token has no reason to change by itself
     before = change_token(db_path)
     db = sqlite3.connect(db_path)
     db.execute("SELECT * FROM sessions").fetchall()
@@ -41,6 +42,23 @@ def test_token_changes_on_commit(db_path):
     before = change_token(db_path)
     _insert(db_path, "s1")
     assert change_token(db_path) != before
+
+
+def test_token_catches_a_second_commit_in_the_same_clock_step(db_path, monkeypatch):
+    """On a filesystem with coarse timestamps the second commit changes no metadata at
+    all, so the token must change by itself once the file settles."""
+    mtime = int(os.stat(db_path).st_mtime)
+    monkeypatch.setattr("api.routes.updates.time.time", lambda: mtime + 1)
+    os.utime(db_path, (mtime, mtime))
+    polled_between_commits = change_token(db_path)
+    _insert(db_path, "s1")
+    os.utime(db_path, (mtime, mtime))
+    assert change_token(db_path) == polled_between_commits  # the collision
+
+    monkeypatch.setattr("api.routes.updates.time.time", lambda: mtime + 60)
+    settled = change_token(db_path)
+    assert settled != polled_between_commits
+    assert change_token(db_path) == settled
 
 
 def test_token_leaves_sqlite_locks_alone(db_path):
@@ -89,6 +107,7 @@ def test_endpoint_sees_a_write_from_another_process(db_path, monkeypatch):
     importlib.reload(updates_mod)
     importlib.reload(main_mod)
     client = TestClient(main_mod.app)
+    os.utime(db_path, (0, 0))
 
     before = client.get("/updates").json()["token"]
     assert client.get("/updates").json()["token"] == before

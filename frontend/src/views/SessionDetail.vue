@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
+import { ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { isAxiosError } from 'axios'
 import { fetchSession, markResultSafe } from '../api'
@@ -18,6 +18,7 @@ const loading = ref(true)
 const error = ref<string | null>(null)
 const toggling = ref<string | null>(null)
 
+// Also does the first load.
 const { live, invalidate } = useLiveUpdates(refresh)
 let latestRequest = 0
 
@@ -42,8 +43,6 @@ async function refresh() {
     if (request === latestRequest) loading.value = false
   }
 }
-
-onMounted(() => refresh().catch(invalidate))
 
 async function toggleSafe(r: ScoreResult) {
   if (toggling.value) return
