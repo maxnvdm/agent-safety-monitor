@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
+import { isAxiosError } from 'axios'
 import { fetchSession, markResultSafe } from '../api'
 import type { Session, ScoreResult } from '../api/types'
 import { useLiveUpdates } from '../useLiveUpdates'
@@ -32,6 +33,8 @@ async function refresh() {
   } catch (e) {
     if (request !== latestRequest) return
     if (!session.value) error.value = String(e)
+    // An unknown id is an answer: look again only when the database changes.
+    if (isAxiosError(e) && e.response?.status === 404) return
     throw e
   } finally {
     if (request === latestRequest) loading.value = false

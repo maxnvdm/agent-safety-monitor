@@ -84,7 +84,9 @@ async function refresh() {
     if (!rows) return
     const known = new Set(sessions.value.map(s => s.id))
     const comparable = !loading.value && !error.value
-    newIds.value = new Set(comparable ? rows.map(s => s.id).filter(id => !known.has(id)) : [])
+    const arrived = comparable ? rows.map(s => s.id).filter(id => !known.has(id)) : []
+    // Keep earlier ones: their highlight plays once, and a second update mustn't cut it short.
+    newIds.value = new Set([...newIds.value, ...arrived])
     sessions.value = rows
     error.value = null
     loading.value = false

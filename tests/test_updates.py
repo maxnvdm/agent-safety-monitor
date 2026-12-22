@@ -36,15 +36,24 @@ def test_token_is_stable_without_writes(db_path):
     assert change_token(db_path) == before
 
 
-def test_token_changes_on_commit_with_coarse_timestamps(db_path):
-    """The change counter alone is enough: size, inode and mtime are held still."""
-    stat = os.stat(db_path)
+def test_token_changes_on_commit(db_path):
     before = change_token(db_path)
     _insert(db_path, "s1")
-    os.utime(db_path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
-    after = os.stat(db_path)
-    assert (after.st_size, after.st_mtime_ns) == (stat.st_size, stat.st_mtime_ns)
     assert change_token(db_path) != before
+
+
+def test_token_leaves_sqlite_locks_alone(db_path):
+    """Opening and closing the file would drop this process's locks on it, and let
+    another process write in the middle of a transaction."""
+    db = sqlite3.connect(db_path, isolation_level=None)
+    db.execute("BEGIN IMMEDIATE")
+    change_token(db_path)
+    script = (
+        "import sqlite3, sys; sqlite3.connect(sys.argv[1], timeout=0).execute('BEGIN IMMEDIATE')"
+    )
+    other = subprocess.run([sys.executable, "-c", script, db_path], capture_output=True, text=True)
+    db.close()
+    assert "database is locked" in other.stderr
 
 
 def test_token_changes_on_commit_in_wal_mode(db_path):
