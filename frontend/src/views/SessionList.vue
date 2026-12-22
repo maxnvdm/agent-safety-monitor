@@ -1,13 +1,16 @@
 <script setup lang="ts">
-import { ref, onMounted, onBeforeUnmount, watch, computed, nextTick } from 'vue'
+import { ref, onBeforeUnmount, watch, computed, nextTick } from 'vue'
 import { useRouter } from 'vue-router'
 import { fetchSessions } from '../api'
 import type { Session, SessionFilters } from '../api/types'
+import { useLiveUpdates } from '../useLiveUpdates'
+import LiveStatus from '../components/LiveStatus.vue'
 
 const router = useRouter()
 const sessions = ref<Session[]>([])
 const loading = ref(true)
 const error = ref<string | null>(null)
+const newIds = ref(new Set<string>())
 
 const SCROLL_KEY = 'sessionList:scrollY'
 let isInitialLoad = true
@@ -33,27 +36,80 @@ const projectOptions = computed(() => {
   const paths = new Set(
     sessions.value.map(s => s.cwd).filter((c): c is string => c !== null)
   )
+  // Keep the chosen project selectable when an update leaves it no rows.
+  if (cwdFilter.value) paths.add(cwdFilter.value)
   return Array.from(paths).sort()
 })
 
-async function load() {
-  loading.value = true
-  error.value = null
+// Also does the first load.
+const { live, invalidate } = useLiveUpdates(refresh)
+let latestRequest = 0
+
+/** Fetch the rows for the current filters, or null if a newer request has replaced this one. */
+async function fetchRows(): Promise<Session[] | null> {
+  const request = ++latestRequest
+  const filters: SessionFilters = {}
+  if (failedOnly.value) filters.failed_only = true
+  if (scorerFilter.value) filters.scorer = scorerFilter.value
+  if (branchFilter.value.trim()) filters.branch = branchFilter.value.trim()
+  if (cwdFilter.value) filters.cwd = cwdFilter.value
   try {
-    const filters: SessionFilters = {}
-    if (failedOnly.value) filters.failed_only = true
-    if (scorerFilter.value) filters.scorer = scorerFilter.value
-    if (branchFilter.value.trim()) filters.branch = branchFilter.value.trim()
-    if (cwdFilter.value) filters.cwd = cwdFilter.value
-    sessions.value = await fetchSessions(filters)
+    const rows = await fetchSessions(filters)
+    return request === latestRequest ? rows : null
   } catch (e) {
-    error.value = String(e)
-  } finally {
-    loading.value = false
+    if (request !== latestRequest) return null
+    throw e
   }
 }
 
-onMounted(load)
+/** Load for new filters: shows "Loading…" and any error in place of the list. */
+async function load() {
+  loading.value = true
+  error.value = null
+  newIds.value = new Set()
+  try {
+    const rows = await fetchRows()
+    if (!rows) return
+    sessions.value = rows
+  } catch (e) {
+    error.value = String(e)
+    invalidate()
+  }
+  loading.value = false
+}
+
+let filterLoad: Promise<void> | null = null
+
+function onFilterChange() {
+  const run = load().finally(() => {
+    if (filterLoad === run) filterLoad = null
+  })
+  filterLoad = run
+}
+
+/** Swap in the latest rows without disturbing the page, marking the ones that just arrived. */
+async function refresh() {
+  // Let a filter load finish: replacing its request could turn its good answer into an error.
+  while (filterLoad) await filterLoad
+  try {
+    const rows = await fetchRows()
+    if (!rows) return
+    const known = new Set(sessions.value.map(s => s.id))
+    const comparable = !loading.value && !error.value
+    const arrived = comparable ? rows.map(s => s.id).filter(id => !known.has(id)) : []
+    // Keep earlier ones: their highlight plays once, and a second update mustn't cut it short.
+    newIds.value = new Set([...newIds.value, ...arrived])
+    sessions.value = rows
+    error.value = null
+  } catch (e) {
+    // With a list on screen, keep it: the live status says it isn't updating.
+    if (loading.value) error.value = String(e)
+    throw e
+  } finally {
+    if (!filterLoad) loading.value = false
+  }
+}
+
 onBeforeUnmount(() => {
   sessionStorage.setItem(SCROLL_KEY, String(window.scrollY))
 })
@@ -70,7 +126,7 @@ watch(loading, async (isLoading) => {
   }
 })
 
-watch([failedOnly, scorerFilter, branchFilter, cwdFilter], load)
+watch([failedOnly, scorerFilter, branchFilter, cwdFilter], onFilterChange)
 
 function open(id: string) {
   router.push(`/sessions/${id}`)
@@ -84,7 +140,10 @@ function formatDate(iso: string | null) {
 
 <template>
   <div class="container" style="padding-top:2rem">
-    <h1 style="margin-bottom:0.25rem">Coding Agent Safety Monitor</h1>
+    <div style="display:flex;align-items:baseline;justify-content:space-between;gap:1rem">
+      <h1 style="margin-bottom:0.25rem">Coding Agent Safety Monitor</h1>
+      <LiveStatus :live="live" />
+    </div>
     <p style="color:var(--text-muted);margin-top:0;margin-bottom:1.5rem">
       {{ sessions.length }} session{{ sessions.length !== 1 ? 's' : '' }} shown
     </p>
@@ -128,7 +187,7 @@ function formatDate(iso: string | null) {
       <div
         v-for="s in sessions"
         :key="s.id"
-        class="card session-row"
+        :class="['card', 'session-row', { 'session-new': newIds.has(s.id) }]"
         @click="open(s.id)"
       >
         <div class="session-meta">
@@ -180,6 +239,10 @@ select, input[type="text"] {
   display: flex;
   flex-direction: column;
   gap: 0.35rem;
+}
+.session-new { animation: arrive 4s ease-out; }
+@keyframes arrive {
+  from { border-color: var(--accent); background: var(--surface2); }
 }
 .session-row:hover { border-color: var(--accent); }
 .session-meta { display: flex; align-items: center; gap: 1rem; }

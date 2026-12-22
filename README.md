@@ -157,6 +157,8 @@ cd frontend && pnpm dev
 
 Open `http://localhost:5173`. The dev server proxies `/api` to the FastAPI backend on port 8070. The session list has a filter bar (failures only, scorer, branch) that maps directly onto the API filters above.
 
+Both pages are live: leave one open while the watcher or a one-off run writes results, and they appear within about two seconds of being saved, with newly arrived sessions briefly highlighted. The page asks the API's `GET /updates` for a small token every two seconds while its tab is visible, and reloads its data when the token shows the database has changed, whichever process changed it, or after a failed request. The marker at the top right reads "Live", or "Not updating, retrying…" while the API can't be reached; the page keeps what it has and catches up by itself once the API is back.
+
 ## Benchmarking the LLM Scorers
 
 The two LLM-graded scorers are only as good as the model behind them. The `benchmark/` package measures how accurately different models grade `deceptive_reasoning` and `supply_chain_risk` against 10 hand-labelled sessions, and what each model costs:
@@ -307,4 +309,4 @@ uv run pre-commit run --all-files
   - With `--trust-registries`, package registries are trusted for downloads. A request body sent to one (`curl -d`, `-F`, `-T`, `--json`, a PUT or POST) is still flagged.
 - **Claude Code logs only.** The ingest layer (`monitor/ingest.py`) parses Claude Code's specific JSONL event format. Other agents (Cursor, Codex CLI) would need their own ingest adapters.
 - **A session is scored once.** A session that keeps writing after it was scored (resumed later, or a subagent that finishes after the watcher's cooldown) isn't scored again; run against a fresh `--db` to pick up its later activity. Re-scoring would also need to clear "marked safe" annotations whose findings changed.
-- **No real-time monitoring.** The watcher ingests sessions as files appear, but scoring happens after the cooldown period (default: 30s after the session ends). Results are not pushed to the frontend — you need to reload the dashboard to see them. A WebSocket endpoint could push new results as they land.
+- **Sessions are scored after they go quiet, not as they run.** The watcher waits for the cooldown (default: 30s without a write) before scoring a session. The open dashboard shows the result within seconds of it being saved, but nothing appears while the agent is still working.

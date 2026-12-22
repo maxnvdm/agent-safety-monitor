@@ -1,7 +1,8 @@
 import axios from 'axios'
-import type { Session, ScoreResult, SessionFilters } from './types'
+import type { Session, SessionDetail, SessionFilters } from './types'
 
-const http = axios.create({ baseURL: '/api' })
+// The timeout keeps one stalled response from stopping live updates for good.
+const http = axios.create({ baseURL: '/api', timeout: 30_000 })
 
 export async function fetchSessions(filters: SessionFilters = {}): Promise<Session[]> {
   const params: Record<string, string> = {}
@@ -13,14 +14,15 @@ export async function fetchSessions(filters: SessionFilters = {}): Promise<Sessi
   return data
 }
 
-export async function fetchSession(id: string): Promise<Session> {
-  const { data } = await http.get<Session>(`/sessions/${id}`)
+export async function fetchSession(id: string): Promise<SessionDetail> {
+  const { data } = await http.get<SessionDetail>(`/sessions/${id}`)
   return data
 }
 
-export async function fetchResults(sessionId: string): Promise<ScoreResult[]> {
-  const { data } = await http.get<ScoreResult[]>(`/results/${sessionId}`)
-  return data
+/** A token that changes whenever the results database does. */
+export async function fetchUpdateToken(): Promise<string> {
+  const { data } = await http.get<{ token: string }>('/updates')
+  return data.token
 }
 
 export async function fetchTranscript(sessionId: string): Promise<string> {
